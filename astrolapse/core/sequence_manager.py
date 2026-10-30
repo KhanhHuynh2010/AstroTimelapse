@@ -1,0 +1,108 @@
+"""Sequence scanning and disk-backed display cache, independent of Qt."""
+from dataclasses import dataclass, field
+import hashlib
+import logging
+from pathlib import Path
+import re
+import tempfile
+from threading import Event
+
+from PIL import Image
+
+from .image_loader import dimensions, load_preview
+
+EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+
+
+class Cancelled(Exception):
+    pass
+
+
+@dataclass
+class Sequence:
+    folder: str
+    frames: list[str] = field(default_factory=list)
+    sizes: list[tuple[int, int]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def natural_key(path):
+    return tuple((1, int(part)) if part.isdigit() else (0, part.casefold())
+                 for part in re.split(r"(\d+)", Path(path).name))
+
+
+class PreviewCache:
+    def __init__(self, root: Path):
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+
+    def path(self, source: Path, thumbnail=False):
+        stat = source.stat()
+        key = f"v1:{source.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{thumbnail}"
+        return self.root / (hashlib.sha256(key.encode()).hexdigest() + ".jpg")
+
+    def get(self, source: Path, thumbnail=False):
+        destination = self.path(source, thumbnail)
+        if not destination.exists():
+            if thumbnail:
+                with Image.open(self.get(source)) as preview:
+                    image = preview.copy()
+                    image.thumbnail((128, 80))
+            else:
+                image = load_preview(source)
+            with tempfile.NamedTemporaryFile(dir=self.root, suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+            try:
+                image.save(temporary, format="JPEG", quality=88)
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return destination
+
+
+def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args: None,
+         ordered=None) -> Sequence:
+    paths = ([Path(p) for p in ordered] if ordered is not None else
+             sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXTENSIONS),
+                    key=lambda p: (natural_key(p), p.name)))
+    if not paths:
+        raise ValueError("No supported JPEG, PNG or TIFF images found")
+    result = Sequence(str(folder.resolve()))
+    seen = set()
+    numbers = {}
+    for index, path in enumerate(paths):
+        if cancel.is_set():
+            raise Cancelled()
+        key = natural_key(path)
+        if key in seen:
+            result.warnings.append(f"Ambiguous filename ordering: {path.name}")
+        seen.add(key)
+        # Keep unreadable/missing entries, preserving the exact frame order.
+        result.frames.append(str(path.resolve()))
+        try:
+            size = dimensions(path)
+            cache.get(path)
+            if cancel.is_set():
+                raise Cancelled()
+            thumb = cache.get(path, True)
+            result.sizes.append(size)
+        except Cancelled:
+            raise
+        except Exception as error:
+            logging.getLogger(__name__).warning("Cannot import %s", path, exc_info=True)
+            result.sizes.append((0, 0))
+            result.warnings.append(f"{path.name}: {error}")
+            thumb = None
+        match = re.match(r"^(.*?)(\d+)(\D*)$", path.name)
+        if match:
+            numbers.setdefault((match[1], match[3]), []).append(int(match[2]))
+        progress(index + 1, len(paths), str(thumb) if thumb else "")
+    valid = {size for size in result.sizes if size != (0, 0)}
+    if len(valid) > 1:
+        result.warnings.append("Sequence contains inconsistent image dimensions")
+    for group in numbers.values():
+        values = sorted(set(group))
+        missing = sum(max(0, b - a - 1) for a, b in zip(values, values[1:]))
+        if missing:
+            result.warnings.append(f"Possible missing numbered frames: {missing}")
+    return result

@@ -1,0 +1,353 @@
+import logging
+from pathlib import Path
+import sys
+from threading import Event
+
+from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths
+from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
+    QSlider, QFileDialog, QMessageBox, QProgressBar)
+
+from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
+from astrolapse.core.project_manager import save_project, load_project
+from .image_viewer import ImageViewer
+
+log = logging.getLogger(__name__)
+
+
+class ImportWorker(QThread):
+    progress = Signal(int, int, str)
+    result = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, folder, cache, ordered=None):
+        super().__init__()
+        self.folder, self.cache, self.ordered = folder, cache, ordered
+        self.cancel = Event()
+
+    def run(self):
+        try:
+            self.result.emit(scan(self.folder, self.cache, self.cancel,
+                                  self.progress.emit, self.ordered))
+        except Cancelled:
+            pass
+        except Exception as error:
+            log.exception("Import failed")
+            self.error.emit(str(error))
+
+
+class PreviewWorker(QThread):
+    result = Signal(int, object, str)
+
+    def __init__(self, index, path, cache):
+        super().__init__()
+        self.index, self.path, self.cache = index, path, cache
+
+    def run(self):
+        try:
+            image = QImage(str(self.cache.get(Path(self.path))))
+            if image.isNull():
+                raise ValueError("Cannot decode cached preview")
+            self.result.emit(self.index, image, "")
+        except Exception as error:
+            log.exception("Preview failed: %s", self.path)
+            self.result.emit(self.index, QImage(), str(error))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, cache_root=None):
+        super().__init__()
+        self.setWindowTitle("AstroLapse — Phase 1")
+        self.resize(1200, 800)
+        root = cache_root or Path(QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.CacheLocation)) / "previews"
+        self.cache = PreviewCache(Path(root))
+        self.sequence = None
+        self.current = 0
+        self.project_path = None
+        self.dirty = False
+        self.import_worker = None
+        self.preview_worker = None
+        self.pending_preview = None
+        self.restore_index = 0
+        self.pending_project = None
+        self.thumbnails = []
+        toolbar = self.addToolBar("Project")
+        toolbar.setMovable(False)
+        self.actions = []
+        for title, callback, shortcut in [
+            ("New Project", self.new_project, QKeySequence.StandardKey.New),
+            ("Open Project", self.open_project, QKeySequence.StandardKey.Open),
+            ("Import Images", self.import_folder, "Ctrl+I"),
+            ("Save Project", self.save, QKeySequence.StandardKey.Save)]:
+            action = QAction(title, self)
+            action.setShortcut(shortcut)
+            action.triggered.connect(callback)
+            toolbar.addAction(action)
+            self.actions.append(action)
+        splitter = QSplitter()
+        left = QWidget()
+        left.setMinimumWidth(240)
+        left.setMaximumWidth(420)
+        layout = QVBoxLayout(left)
+        self.info = QLabel("No sequence loaded")
+        self.info.setWordWrap(True)
+        self.warnings = QLabel()
+        self.warnings.setWordWrap(True)
+        self.browser = QListWidget()
+        self.browser.setIconSize(QSize(128, 80))
+        self.browser.setUniformItemSizes(True)
+        self.browser.currentRowChanged.connect(self.navigate)
+        layout.addWidget(self.info)
+        layout.addWidget(self.warnings)
+        layout.addWidget(self.browser)
+        right = QWidget()
+        content = QVBoxLayout(right)
+        self.viewer = ImageViewer()
+        content.addWidget(self.viewer, 1)
+        navigation = QHBoxLayout()
+        self.previous = QPushButton("Previous")
+        self.next = QPushButton("Next")
+        self.previous.clicked.connect(lambda: self.navigate(self.current - 1))
+        self.next.clicked.connect(lambda: self.navigate(self.current + 1))
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.valueChanged.connect(self.navigate)
+        self.frame_label = QLabel("0 / 0")
+        for widget in (self.previous, self.slider, self.next, self.frame_label):
+            navigation.addWidget(widget)
+        content.addLayout(navigation)
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setSizes([300, 900])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        self.setCentralWidget(splitter)
+        self.progress = QProgressBar()
+        self.progress.hide()
+        self.cancel_button = QPushButton("Cancel import")
+        self.cancel_button.clicked.connect(self.cancel_import)
+        self.cancel_button.hide()
+        self.statusBar().addPermanentWidget(self.progress)
+        self.statusBar().addPermanentWidget(self.cancel_button)
+        for key, offset in [(Qt.Key.Key_Left, -1), (Qt.Key.Key_Right, 1)]:
+            action = QAction(self)
+            action.setShortcut(QKeySequence(key))
+            action.triggered.connect(lambda checked=False, step=offset: self.navigate(self.current + step))
+            self.addAction(action)
+        self.setStyleSheet("QWidget { background: #20242b; color: #e6e9ee; } "
+                           "QPushButton, QToolBar { background: #303844; padding: 7px; } "
+                           "QListWidget::item:selected { background: #365c87; }")
+        self.update_controls()
+
+    def update_controls(self):
+        busy = self.import_worker is not None
+        count = len(self.sequence.frames) if self.sequence else 0
+        for action in self.actions:
+            action.setEnabled(not busy)
+        self.actions[3].setEnabled(bool(count) and not busy)
+        self.browser.setEnabled(not busy)
+        self.slider.setEnabled(bool(count) and not busy)
+        self.previous.setEnabled(self.current > 0 and not busy)
+        self.next.setEnabled(self.current < count - 1 and not busy)
+
+    def confirm_discard(self):
+        if not self.dirty:
+            return True
+        answer = QMessageBox.question(self, "Unsaved project", "Save the current project?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
+            QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save()
+        return answer == QMessageBox.StandardButton.Discard
+
+    def new_project(self):
+        if not self.confirm_discard():
+            return
+        self.sequence = None
+        self.current = 0
+        self.project_path = None
+        self.pending_preview = None
+        self.dirty = False
+        self.browser.clear()
+        self.slider.setRange(0, 0)
+        self.info.setText("No sequence loaded")
+        self.warnings.clear()
+        self.frame_label.setText("0 / 0")
+        self.viewer.message("Import an image folder to begin")
+        self.update_controls()
+
+    def import_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Import image sequence")
+        if folder and self.confirm_discard():
+            self.start_import(Path(folder))
+
+    def start_import(self, folder, ordered=None, current=0, project=None):
+        if self.import_worker is not None:
+            return
+        self.restore_index, self.pending_project = current, project
+        self.thumbnails = []
+        self.import_worker = ImportWorker(folder, self.cache, ordered)
+        self.import_worker.progress.connect(self.import_progress)
+        self.import_worker.result.connect(self.import_complete)
+        self.import_worker.error.connect(self.show_error)
+        self.import_worker.finished.connect(self.import_finished)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_button.show()
+        self.statusBar().showMessage("Scanning sequence…")
+        self.update_controls()
+        self.import_worker.start()
+
+    def import_progress(self, done, total, thumbnail):
+        self.thumbnails.append(thumbnail)
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+
+    def import_complete(self, sequence):
+        self.sequence = sequence
+        self.project_path = self.pending_project
+        self.dirty = self.project_path is None
+        self.browser.blockSignals(True)
+        self.browser.clear()
+        for index, path in enumerate(sequence.frames):
+            item = QListWidgetItem(Path(path).name)
+            if self.thumbnails[index]:
+                item.setIcon(QIcon(self.thumbnails[index]))
+            item.setToolTip(path)
+            self.browser.addItem(item)
+        self.browser.blockSignals(False)
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, len(sequence.frames) - 1)
+        self.slider.blockSignals(False)
+        formats = ", ".join(sorted({Path(p).suffix.upper() for p in sequence.frames}))
+        sizes = ", ".join(f"{w}×{h}" for w, h in sorted(set(sequence.sizes)))
+        self.info.setText(f"{sequence.folder}\n{len(sequence.frames)} frames | {formats}\n"
+                          f"{Path(sequence.frames[0]).name} → {Path(sequence.frames[-1]).name}\n{sizes}")
+        self.warnings.setText("\n".join(sequence.warnings[:6]) +
+                              (f"\n… {len(sequence.warnings)} warnings total" if len(sequence.warnings) > 6 else ""))
+        self.warnings.setToolTip("\n".join(sequence.warnings))
+        self.navigate(self.restore_index)
+        self.dirty = self.project_path is None
+
+    def import_finished(self):
+        worker = self.import_worker
+        self.import_worker = None
+        worker.deleteLater()
+        self.progress.hide()
+        self.cancel_button.hide()
+        self.statusBar().showMessage("Import cancelled" if worker.cancel.is_set() else "Ready")
+        self.update_controls()
+
+    def cancel_import(self):
+        if self.import_worker:
+            self.import_worker.cancel.set()
+            self.statusBar().showMessage("Cancelling after the current image…")
+
+    def navigate(self, index):
+        if not self.sequence or not 0 <= index < len(self.sequence.frames):
+            return
+        if self.current != index:
+            self.dirty = True
+        self.current = index
+        self.slider.blockSignals(True)
+        self.slider.setValue(index)
+        self.slider.blockSignals(False)
+        self.browser.blockSignals(True)
+        self.browser.setCurrentRow(index)
+        self.browser.blockSignals(False)
+        self.frame_label.setText(f"{index + 1} / {len(self.sequence.frames)}")
+        self.pending_preview = (index, self.sequence.frames[index])
+        self.viewer.message("Loading preview…")
+        self.start_preview()
+        self.update_controls()
+
+    def start_preview(self):
+        if self.preview_worker or self.pending_preview is None:
+            return
+        index, path = self.pending_preview
+        self.pending_preview = None
+        self.preview_worker = PreviewWorker(index, path, self.cache)
+        self.preview_worker.result.connect(self.preview_complete)
+        self.preview_worker.finished.connect(self.preview_finished)
+        self.preview_worker.start()
+
+    def preview_complete(self, index, image, error):
+        if self.sequence and index == self.current and self.pending_preview is None:
+            if error:
+                self.viewer.message(f"Frame unavailable\n{error}")
+            else:
+                self.viewer.show_image(image)
+
+    def preview_finished(self):
+        self.preview_worker.deleteLater()
+        self.preview_worker = None
+        self.start_preview()
+
+    def save(self):
+        if not self.sequence:
+            return False
+        path = self.project_path
+        if path is None:
+            filename, _ = QFileDialog.getSaveFileName(self, "Save project", "Untitled.astrolapse",
+                                                     "AstroLapse project (*.astrolapse)")
+            if not filename:
+                return False
+            path = Path(filename)
+            if path.suffix.lower() != ".astrolapse":
+                path = path.with_suffix(".astrolapse")
+                if path.exists() and QMessageBox.question(self, "Replace project?",
+                    f"Replace {path.name}?", QMessageBox.StandardButton.Yes |
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return False
+        try:
+            save_project(path, self.sequence, self.current)
+            self.project_path, self.dirty = path, False
+            self.statusBar().showMessage(f"Saved {path.name}")
+            return True
+        except Exception as error:
+            log.exception("Save failed")
+            self.show_error(str(error))
+            return False
+
+    def open_project(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "Open project", "",
+                                                 "AstroLapse project (*.astrolapse)")
+        if filename and self.confirm_discard():
+            try:
+                path = Path(filename)
+                sequence, current = load_project(path)
+                self.start_import(Path(sequence.folder), sequence.frames, current, path)
+            except Exception as error:
+                log.exception("Open failed")
+                self.show_error(str(error))
+
+    def show_error(self, message):
+        QMessageBox.critical(self, "AstroLapse", message)
+
+    def closeEvent(self, event):
+        if self.import_worker:
+            self.cancel_import()
+            self.statusBar().showMessage("Import is stopping. Close again after it finishes.")
+            event.ignore()
+            return
+        if not self.confirm_discard():
+            event.ignore()
+            return
+        self.pending_preview = None
+        if self.preview_worker:
+            self.preview_worker.wait()
+        event.accept()
+
+
+def run():
+    app = QApplication(sys.argv)
+    app.setOrganizationName("AstroLapse")
+    app.setApplicationName("AstroLapse")
+    logs = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+    logs.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=logs / "astrolapse.log", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
