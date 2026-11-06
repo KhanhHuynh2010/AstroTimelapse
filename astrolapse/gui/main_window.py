@@ -7,11 +7,13 @@ from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths
 from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QSlider, QFileDialog, QMessageBox, QProgressBar)
+    QSlider, QFileDialog, QMessageBox, QProgressBar, QSpinBox)
 
 from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
+from astrolapse.core.luminance_analyzer import Analysis, analyze_sequence, smooth_brightness
 from .image_viewer import ImageViewer
+from .luminance_chart import LuminanceChart
 
 log = logging.getLogger(__name__)
 
@@ -55,10 +57,37 @@ class PreviewWorker(QThread):
             self.result.emit(self.index, QImage(), str(error))
 
 
+class AnalysisWorker(QThread):
+    progress = Signal(int, int, str)
+    result = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, paths, window, previous=None):
+        super().__init__()
+        self.paths, self.window, self.previous = list(paths), window, previous
+        self.cancel = Event()
+
+    def run(self):
+        try:
+            if self.previous and self.previous.matches_sources(self.paths):
+                analysis = Analysis(self.previous.frames,
+                    smooth_brightness([f.brightness for f in self.previous.frames], self.window),
+                    self.previous.signatures, self.window)
+            else:
+                analysis = analyze_sequence(self.paths, self.cancel, self.progress.emit, self.window)
+            if not self.cancel.is_set():
+                self.result.emit(analysis)
+        except Cancelled:
+            pass
+        except Exception as error:
+            log.exception("Analysis failed")
+            self.error.emit(str(error))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cache_root=None):
         super().__init__()
-        self.setWindowTitle("AstroLapse — Phase 1")
+        self.setWindowTitle("AstroLapse — Luminance analysis")
         self.resize(1200, 800)
         root = cache_root or Path(QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.CacheLocation)) / "previews"
@@ -68,6 +97,10 @@ class MainWindow(QMainWindow):
         self.project_path = None
         self.dirty = False
         self.import_worker = None
+        self.analysis_worker = None
+        self.pending_analysis = None
+        self.pending_window = 21
+        self.pending_warnings = []
         self.preview_worker = None
         self.pending_preview = None
         self.restore_index = 0
@@ -86,6 +119,9 @@ class MainWindow(QMainWindow):
             action.triggered.connect(callback)
             toolbar.addAction(action)
             self.actions.append(action)
+        self.analyze_action = QAction("Analyze", self)
+        self.analyze_action.triggered.connect(lambda: self.start_analysis())
+        toolbar.addAction(self.analyze_action)
         splitter = QSplitter()
         left = QWidget()
         left.setMinimumWidth(240)
@@ -117,6 +153,22 @@ class MainWindow(QMainWindow):
         for widget in (self.previous, self.slider, self.next, self.frame_label):
             navigation.addWidget(widget)
         content.addLayout(navigation)
+        analysis_controls = QHBoxLayout()
+        analysis_controls.addWidget(QLabel("Smoothing window (frames):"))
+        self.smoothing = QSpinBox()
+        self.smoothing.setRange(3, 501)
+        self.smoothing.setSingleStep(2)
+        self.smoothing.setValue(21)
+        self.smoothing.editingFinished.connect(self.smoothing_changed)
+        analysis_controls.addWidget(self.smoothing)
+        analysis_controls.addWidget(QLabel("Assumes sRGB; embedded profiles are not transformed."), 1)
+        content.addLayout(analysis_controls)
+        self.chart = LuminanceChart()
+        self.chart.frame_selected.connect(self.navigate)
+        content.addWidget(self.chart)
+        self.analysis_info = QLabel("No analysis yet")
+        self.analysis_info.setWordWrap(True)
+        content.addWidget(self.analysis_info)
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setSizes([300, 900])
@@ -141,15 +193,19 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def update_controls(self):
-        busy = self.import_worker is not None
+        importing = self.import_worker is not None
+        busy = importing or self.analysis_worker is not None
         count = len(self.sequence.frames) if self.sequence else 0
         for action in self.actions:
             action.setEnabled(not busy)
         self.actions[3].setEnabled(bool(count) and not busy)
-        self.browser.setEnabled(not busy)
-        self.slider.setEnabled(bool(count) and not busy)
-        self.previous.setEnabled(self.current > 0 and not busy)
-        self.next.setEnabled(self.current < count - 1 and not busy)
+        self.analyze_action.setEnabled(bool(count) and not busy)
+        self.smoothing.setEnabled(bool(count) and not busy)
+        self.browser.setEnabled(not importing)
+        self.chart.setEnabled(not importing)
+        self.slider.setEnabled(bool(count) and not importing)
+        self.previous.setEnabled(self.current > 0 and not importing)
+        self.next.setEnabled(self.current < count - 1 and not importing)
 
     def confirm_discard(self):
         if not self.dirty:
@@ -162,6 +218,8 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Discard
 
     def new_project(self):
+        if self.import_worker or self.analysis_worker:
+            return
         if not self.confirm_discard():
             return
         self.sequence = None
@@ -175,6 +233,9 @@ class MainWindow(QMainWindow):
         self.warnings.clear()
         self.frame_label.setText("0 / 0")
         self.viewer.message("Import an image folder to begin")
+        self.chart.set_analysis(None)
+        self.analysis_info.setText("No analysis yet")
+        self.set_smoothing(21)
         self.update_controls()
 
     def import_folder(self):
@@ -182,9 +243,12 @@ class MainWindow(QMainWindow):
         if folder and self.confirm_discard():
             self.start_import(Path(folder))
 
-    def start_import(self, folder, ordered=None, current=0, project=None):
-        if self.import_worker is not None:
+    def start_import(self, folder, ordered=None, current=0, project=None,
+                     analysis=None, smoothing_window=21, warnings=None):
+        if self.import_worker is not None or self.analysis_worker is not None:
             return
+        self.pending_analysis, self.pending_window = analysis, smoothing_window
+        self.pending_warnings = list(warnings or [])
         self.restore_index, self.pending_project = current, project
         self.thumbnails = []
         self.import_worker = ImportWorker(folder, self.cache, ordered)
@@ -195,6 +259,7 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 0)
         self.progress.show()
         self.cancel_button.show()
+        self.cancel_button.setText("Cancel import")
         self.statusBar().showMessage("Scanning sequence…")
         self.update_controls()
         self.import_worker.start()
@@ -206,6 +271,15 @@ class MainWindow(QMainWindow):
 
     def import_complete(self, sequence):
         self.sequence = sequence
+        sequence.smoothing_window = self.pending_window
+        if self.pending_analysis and self.pending_analysis.matches_sources(sequence.frames):
+            sequence.analysis = self.pending_analysis
+        elif self.pending_analysis:
+            sequence.warnings.append("Saved analysis discarded because source files changed; analyze again")
+        sequence.warnings.extend(w for w in self.pending_warnings if w not in sequence.warnings)
+        self.pending_analysis = None
+        self.set_smoothing(sequence.smoothing_window)
+        self.chart.set_analysis(sequence.analysis)
         self.project_path = self.pending_project
         self.dirty = self.project_path is None
         self.browser.blockSignals(True)
@@ -240,9 +314,90 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def cancel_import(self):
-        if self.import_worker:
-            self.import_worker.cancel.set()
+        worker = self.import_worker or self.analysis_worker
+        if worker:
+            worker.cancel.set()
             self.statusBar().showMessage("Cancelling after the current image…")
+
+    def set_smoothing(self, value):
+        self.smoothing.blockSignals(True)
+        self.smoothing.setValue(value)
+        self.smoothing.blockSignals(False)
+
+    def smoothing_changed(self):
+        if not self.sequence or self.import_worker or self.analysis_worker:
+            return
+        value = self.smoothing.value()
+        value = value if value % 2 else min(value + 1, 501)
+        self.set_smoothing(value)
+        if value == self.sequence.smoothing_window:
+            return
+        if self.sequence.analysis:
+            self.start_analysis(reuse=True)
+        else:
+            self.sequence.smoothing_window = value
+            self.dirty = True
+
+    def start_analysis(self, reuse=False):
+        if not self.sequence or self.import_worker or self.analysis_worker:
+            return
+        value = self.smoothing.value()
+        value = value if value % 2 else min(value + 1, 501)
+        self.set_smoothing(value)
+        self.analysis_worker = AnalysisWorker(self.sequence.frames, value,
+            self.sequence.analysis if reuse else None)
+        self.analysis_worker.progress.connect(self.analysis_progress)
+        self.analysis_worker.result.connect(self.analysis_complete)
+        self.analysis_worker.error.connect(self.show_error)
+        self.analysis_worker.finished.connect(self.analysis_finished)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_button.setText("Cancel analysis")
+        self.cancel_button.show()
+        self.statusBar().showMessage("Analyzing luminance…")
+        self.update_controls()
+        self.analysis_worker.start()
+
+    def analysis_progress(self, done, total, filename):
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+        self.statusBar().showMessage(f"Analyzing {done}/{total}: {filename}")
+
+    def analysis_complete(self, analysis):
+        if self.analysis_worker.cancel.is_set():
+            return
+        self.sequence.analysis = analysis
+        self.sequence.smoothing_window = analysis.window
+        self.chart.set_analysis(analysis)
+        self.dirty = True
+        self.update_analysis_info()
+
+    def analysis_finished(self):
+        worker = self.analysis_worker
+        self.analysis_worker = None
+        worker.deleteLater()
+        self.set_smoothing(self.sequence.smoothing_window)
+        self.progress.hide()
+        self.cancel_button.hide()
+        self.statusBar().showMessage("Analysis cancelled" if worker.cancel.is_set() else "Ready")
+        self.update_controls()
+
+    def update_analysis_info(self):
+        analysis = self.sequence.analysis if self.sequence else None
+        if not analysis:
+            self.analysis_info.setText("No analysis yet")
+            self.analysis_info.setToolTip("")
+            return
+        frame = analysis.frames[self.current]
+        errors = [f"Frame {i + 1}: {f.error}" for i, f in enumerate(analysis.frames) if f.error]
+        unreliable = sum(not f.error and (f.dark_fraction > 0.5 or f.clipped_fraction > 0.05)
+                         for f in analysis.frames)
+        details = (f"Frame unavailable: {frame.error}" if frame.error else
+            f"Linear luminance: {frame.brightness:.6g} | Target: {analysis.target[self.current]:.6g} | "
+            f"Median: {frame.median:.6g} | P10/P90: {frame.p10:.6g}/{frame.p90:.6g}")
+        self.analysis_info.setText(f"{details}\n{len(errors)} failed frames (gaps retained); "
+            f"{unreliable} mostly black / clipped frames. Global analysis can be unreliable for scene changes.")
+        self.analysis_info.setToolTip("\n".join(errors))
 
     def navigate(self, index):
         if not self.sequence or not 0 <= index < len(self.sequence.frames):
@@ -257,6 +412,8 @@ class MainWindow(QMainWindow):
         self.browser.setCurrentRow(index)
         self.browser.blockSignals(False)
         self.frame_label.setText(f"{index + 1} / {len(self.sequence.frames)}")
+        self.chart.set_current(index)
+        self.update_analysis_info()
         self.pending_preview = (index, self.sequence.frames[index])
         self.viewer.message("Loading preview…")
         self.start_preview()
@@ -317,7 +474,8 @@ class MainWindow(QMainWindow):
             try:
                 path = Path(filename)
                 sequence, current = load_project(path)
-                self.start_import(Path(sequence.folder), sequence.frames, current, path)
+                self.start_import(Path(sequence.folder), sequence.frames, current, path,
+                                  sequence.analysis, sequence.smoothing_window, sequence.warnings)
             except Exception as error:
                 log.exception("Open failed")
                 self.show_error(str(error))
@@ -326,9 +484,9 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "AstroLapse", message)
 
     def closeEvent(self, event):
-        if self.import_worker:
+        if self.import_worker or self.analysis_worker:
             self.cancel_import()
-            self.statusBar().showMessage("Import is stopping. Close again after it finishes.")
+            self.statusBar().showMessage("Background work is stopping. Close again after it finishes.")
             event.ignore()
             return
         if not self.confirm_discard():

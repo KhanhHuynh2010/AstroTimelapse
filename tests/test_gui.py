@@ -8,6 +8,9 @@ from PIL import Image
 import pytest
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QTimer
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from threading import Event
 
 from astrolapse.gui.main_window import MainWindow
 from astrolapse.core.project_manager import save_project, load_project
@@ -79,6 +82,14 @@ def test_600_frame_gui_remains_responsive(app, tmp_path):
     window.navigate(599)
     wait_until(app, lambda: window.preview_worker is None)
     assert not window.viewer.image.isNull()
+    ticks.clear()
+    timer.start()
+    window.start_analysis()
+    wait_until(app, lambda: window.analysis_worker is None)
+    timer.stop()
+    assert ticks
+    assert len(window.sequence.analysis.frames) == 600
+    assert not any(frame.error for frame in window.sequence.analysis.frames)
     window.dirty = False
     window.close()
 
@@ -96,4 +107,84 @@ def test_cancel_keeps_previous_project(app, tmp_path):
     wait_until(app, lambda: window.import_worker is None)
     assert window.sequence is previous
     window.dirty = False
+    window.close()
+
+
+def test_analysis_graph_smoothing_save_reopen(app, tmp_path, monkeypatch):
+    source = tmp_path / "photos"
+    source.mkdir()
+    for index, value in enumerate((60, 100, 60, 100, 60)):
+        Image.new("RGB", (80, 40), (value, value, value)).save(source / f"{index}.png")
+    window = MainWindow(tmp_path / "cache")
+    window.show()
+    window.start_import(source)
+    wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
+    window.start_analysis()
+    wait_until(app, lambda: window.analysis_worker is None)
+    analysis = window.sequence.analysis
+    assert analysis is window.chart.analysis
+    assert "Linear luminance" in window.analysis_info.text()
+    rect = window.chart.plot_rect()
+    QTest.mouseClick(window.chart, Qt.MouseButton.LeftButton,
+                     pos=QPoint(int(rect.right()), int(rect.center().y())))
+    wait_until(app, lambda: window.preview_worker is None)
+    assert window.current == 4
+
+    def unexpected_decode(*args):
+        raise AssertionError("Smoothing should reuse existing measurements")
+
+    monkeypatch.setattr("astrolapse.core.luminance_analyzer.load_luminance", unexpected_decode)
+    window.smoothing.setValue(10)
+    window.smoothing_changed()
+    wait_until(app, lambda: window.analysis_worker is None)
+    assert window.sequence.analysis.window == 11
+    assert window.sequence.analysis.frames is analysis.frames
+    assert not any(frame.error for frame in window.sequence.analysis.frames)
+    window.project_path = tmp_path / "analyzed.astrolapse"
+    assert window.save()
+    sequence, current = load_project(window.project_path)
+    window.start_import(Path(sequence.folder), sequence.frames, current, window.project_path,
+                         sequence.analysis, sequence.smoothing_window)
+    wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
+    assert window.sequence.analysis.to_dict() == sequence.analysis.to_dict()
+    assert window.smoothing.value() == 11 and not window.dirty
+    window.new_project()
+    assert window.chart.analysis is None and not window.analyze_action.isEnabled()
+    window.close()
+
+
+def test_cancel_analysis_retains_previous_results(app, tmp_path, monkeypatch):
+    import astrolapse.core.luminance_analyzer as analyzer
+
+    source = tmp_path / "photos"
+    source.mkdir()
+    Image.new("RGB", (40, 20), (50, 50, 50)).save(source / "1.jpg")
+    window = MainWindow(tmp_path / "cache")
+    window.start_import(source)
+    wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
+    window.start_analysis()
+    wait_until(app, lambda: window.analysis_worker is None)
+    previous = window.sequence.analysis
+    window.dirty = False
+    entered, release = Event(), Event()
+    original = analyzer.load_luminance
+
+    def gated_decode(*args):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("Test decode gate timed out")
+        return original(*args)
+
+    monkeypatch.setattr(analyzer, "load_luminance", gated_decode)
+    try:
+        window.start_analysis()
+        wait_until(app, entered.is_set)
+        assert not window.actions[0].isEnabled()
+        window.cancel_import()
+    finally:
+        release.set()
+    wait_until(app, lambda: window.analysis_worker is None)
+    assert window.sequence.analysis is previous
+    assert not window.dirty
+    assert window.analyze_action.isEnabled()
     window.close()

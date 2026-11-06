@@ -6,10 +6,14 @@ from pathlib import Path
 import re
 import tempfile
 from threading import Event
+from typing import TYPE_CHECKING
 
 from PIL import Image
 
 from .image_loader import dimensions, load_preview
+
+if TYPE_CHECKING:
+    from .luminance_analyzer import Analysis
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
@@ -24,6 +28,8 @@ class Sequence:
     frames: list[str] = field(default_factory=list)
     sizes: list[tuple[int, int]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    analysis: "Analysis | None" = None
+    smoothing_window: int = 21
 
 
 def natural_key(path):

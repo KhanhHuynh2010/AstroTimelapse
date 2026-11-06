@@ -1,6 +1,51 @@
 # AstroLapse development status
 
-Updated: 2026-10-30 (Asia/Saigon)
+Updated: 2026-11-06 (Asia/Saigon)
+
+## Phase 2 — implemented and automated checks passing
+
+- Background cancellable per-frame luminance analysis, with progress and live navigation.
+- Linear sRGB luminance from bounded source samples, independent of lossy display previews.
+- Unsigned TIFF 16-bit measurement without uint8 quantization; grayscale/RGB and planar RGB.
+- Robust trimmed log brightness, mean/median/P10/P90 and black/clipping fractions.
+- Adjustable robust Gaussian local linear smoothing in EV, preserving linear EV
+  trends at boundaries. Failed frames retain positions and split target curves.
+- Clickable Qt luminance chart, current-frame cursor, statistics and error details.
+- Backward-compatible project analysis/settings persistence and size/mtime invalidation.
+- No new dependencies. Application version is now 0.2.0.
+
+Verification performed on 2026-11-06:
+
+`.runtime\python\python.exe -m pytest -q`
+
+**Result: 24 passed in 6.36 seconds.** Includes all Phase 1 regressions and new
+analysis tests for constant exposure, alternating flicker, linear EV ramps,
+bright spatial/temporal outliers, zero luminance, JPEG/PNG/TIFF consistency,
+TIFF 16-bit dark signals, corrupt/missing frames, cancellation, source hashes,
+legacy/new project roundtrips and invalid/stale saved analysis. GUI tests cover
+600-frame background analysis with an active GUI timer, graph click navigation,
+measurement reuse for smoothing, save/reopen and transactional cancellation.
+
+`.runtime\python\python.exe -m compileall -q astrolapse main.py` and
+`git diff --check` also succeeded for this milestone.
+
+An offscreen 100-frame synthetic night-sky sequence was imported, analyzed and
+rendered to `.runtime/phase2-preview.png`; the screenshot was visually inspected.
+The smoke script explicitly loaded Segoe UI as in the Phase 1 environment.
+Native interactive Windows testing and full-resolution performance remain unverified.
+
+Analysis limitations:
+
+- Assumes sRGB transfer/primaries for RGB/grayscale, including TIFF; does not
+  transform embedded ICC profiles or infer whether TIFF is linear.
+- Transparent, CMYK, signed/floating-point and unsupported channel layouts produce
+  explicit per-frame analysis errors. Only the first TIFF page is measured.
+- Samples at most 512 by 512 pixels per source; decoding may allocate a full frame.
+  Sampling can miss small features. Source size/mtime checks are not content hashes.
+- Global brightness cannot reliably classify every scene cut/cloud/illumination
+  event. Mostly black/clipped frames are flagged. Short segments smooth weakly.
+- Cancellation waits for the current decode or smoothing pass. No pixel exposure
+  correction, corrected export, video, RAW or packaged executable yet.
 
 ## Phase 1 — implemented and automated checks passing
 
@@ -15,7 +60,7 @@ Updated: 2026-10-30 (Asia/Saigon)
 - Missing source frames retain their positions when reopening projects.
 - Windows setup/run/build scripts and English documentation.
 
-## Verification actually performed
+## Historical Phase 1 verification (2026-10-30)
 
 Environment: Windows, locally provisioned Python 3.12.10, PySide6 6.12.0,
 Pillow 12.3.0, NumPy 2.5.4, tifffile 2026.10.15, pytest 9.2.0.
@@ -58,9 +103,8 @@ cache temporary-file collisions; source overwrite risk; excessive sidebar width.
 
 ## Subsequent phases — not started
 
-- Phase 2: luminance statistics, chart, smoothing and background analysis.
 - Phase 3: deflicker, EV correction, comparison and corrected image export.
 - Phase 4: FFmpeg video rendering and encoder detection.
 - Phase 5: RAW integration, compatibility validation and release packaging.
 
-Recommended milestone commit: `Implement Phase 1 desktop sequence browser and project persistence`.
+Recommended milestone commit: `Add Phase 2 linear luminance analysis and interactive target graph`.
