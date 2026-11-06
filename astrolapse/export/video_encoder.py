@@ -1,0 +1,430 @@
+"""Bounded, cancellable FFmpeg video rendering with transactional publication."""
+from collections import deque
+from dataclasses import asdict, dataclass
+import logging
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import shutil
+import subprocess
+import tempfile
+from threading import Event, Thread
+import time
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from astrolapse.core.deflicker_engine import (
+    DeflickerSettings, apply_exposure, calculate_corrections, load_source,
+)
+from astrolapse.core.luminance_analyzer import Analysis, source_signature
+from astrolapse.core.sequence_manager import Cancelled
+
+log = logging.getLogger(__name__)
+_RESOLUTIONS = {"1080p": (1920, 1080), "4k": (3840, 2160)}
+_STALL_SECONDS = 120.0
+_PROBE_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class VideoSettings:
+    resolution: str = "1080p"
+    fps: int = 24
+    codec: str = "h264"
+    hardware: str = "auto"
+    quality: int = 20
+    fit: str = "pad"
+    ffmpeg_path: str = ""
+
+    def __post_init__(self):
+        for name, choices in (("resolution", _RESOLUTIONS), ("codec", {"h264", "h265"}),
+                              ("hardware", {"auto", "nvenc", "cpu"}), ("fit", {"pad", "crop"})):
+            value = getattr(self, name)
+            if not isinstance(value, str) or value not in choices:
+                raise ValueError(f"Unsupported video {name}: {value!r}")
+        if type(self.fps) is not int or self.fps not in {24, 25, 30, 60}:
+            raise ValueError("Video FPS must be 24, 25, 30 or 60")
+        if type(self.quality) is not int or not 0 <= self.quality <= 51:
+            raise ValueError("Video quality must be an integer from 0 to 51")
+        if not isinstance(self.ffmpeg_path, str) or "\0" in self.ffmpeg_path:
+            raise ValueError("Invalid FFmpeg executable path")
+
+    @property
+    def dimensions(self):
+        return _RESOLUTIONS[self.resolution]
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("Invalid video settings")
+        try:
+            return cls(**data)
+        except TypeError as error:
+            raise ValueError("Invalid video settings") from error
+
+
+@dataclass(frozen=True)
+class VideoCapabilities:
+    ffmpeg_path: str
+    encoders: list[str]
+
+
+@dataclass(frozen=True)
+class VideoResult:
+    path: str
+    encoder: str
+    frame_count: int
+    warnings: list[str]
+
+
+class FFmpegError(RuntimeError):
+    """An encoder/process failure eligible for Auto's CPU retry."""
+
+
+def _check_cancel(cancel):
+    if cancel.is_set():
+        raise Cancelled()
+
+
+def _subprocess_options():
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+def _resolve_ffmpeg(configured):
+    if not isinstance(configured, str) or "\0" in configured:
+        raise ValueError("Invalid FFmpeg executable path")
+    candidate = shutil.which(configured or "ffmpeg")
+    if not candidate:
+        raise FileNotFoundError("FFmpeg was not found. Install FFmpeg on PATH or select ffmpeg.exe")
+    path = Path(candidate).resolve()
+    # Windows batch files can involve cmd.exe even with shell=False.
+    if os.name == "nt" and path.suffix.lower() != ".exe":
+        raise ValueError("Select the FFmpeg .exe executable, not a batch/script file")
+    return str(path)
+
+
+def _stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+
+def detect_capabilities(ffmpeg_path="", cancel=None):
+    """List advertised video encoders; this does not prove GPU/driver usability."""
+    cancel = cancel if cancel is not None else Event()
+    _check_cancel(cancel)
+    executable = _resolve_ffmpeg(ffmpeg_path)
+    process = subprocess.Popen([executable, "-hide_banner", "-encoders"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        **_subprocess_options())
+    deadline = time.monotonic() + _PROBE_SECONDS
+    try:
+        while True:
+            _check_cancel(cancel)
+            if time.monotonic() > deadline:
+                raise FFmpegError("FFmpeg encoder detection timed out")
+            try:
+                output, error = process.communicate(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode:
+            raise FFmpegError("FFmpeg encoder detection failed: " + error.decode("utf-8", "replace")[-4000:])
+        encoders = []
+        for line in output.decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and len(parts[0]) == 6 and parts[0].startswith("V") and parts[1] != "=":
+                encoders.append(parts[1])
+        return VideoCapabilities(executable, sorted(set(encoders)))
+    finally:
+        _stop_process(process)
+        for pipe in (process.stdout, process.stderr):
+            if pipe:
+                pipe.close()
+
+
+def _encoder_candidates(settings, capabilities):
+    cpu, gpu = ("libx264", "h264_nvenc") if settings.codec == "h264" else ("libx265", "hevc_nvenc")
+    advertised = set(capabilities.encoders)
+    if settings.hardware == "cpu":
+        candidates = [cpu] if cpu in advertised else []
+    elif settings.hardware == "nvenc":
+        candidates = [gpu] if gpu in advertised else []
+    else:
+        candidates = [name for name in (gpu, cpu) if name in advertised]
+    if not candidates:
+        raise FFmpegError(f"This FFmpeg build has no requested {settings.codec}/{settings.hardware} encoder")
+    return candidates
+
+
+def _command(executable, output, settings, encoder, frame_count):
+    width, height = settings.dimensions
+    command = [executable, "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin",
+        "-progress", "pipe:1", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", f"{width}x{height}", "-framerate", str(settings.fps),
+        "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "pc",
+        "-i", "pipe:0", "-an", "-vf",
+        "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p",
+        "-c:v", encoder]
+    if encoder.endswith("_nvenc"):
+        command += ["-preset", "p4"]
+        if settings.quality == 0:
+            # NVENC CQ=0 means automatic, not maximum quality.
+            command += ["-rc", "constqp", "-qp", "0"]
+        else:
+            command += ["-rc", "vbr", "-cq", str(settings.quality), "-b:v", "0"]
+    else:
+        command += ["-preset", "medium", "-crf", str(settings.quality), "-threads", "4"]
+        if encoder == "libx265":
+            command += ["-x265-params", "pools=4:frame-threads=2:log-level=error"]
+    if settings.codec == "h265":
+        command += ["-tag:v", "hvc1"]
+    command += ["-pix_fmt", "yuv420p", "-color_primaries", "bt709",
+        "-color_trc", "iec61966-2-1", "-colorspace", "bt709", "-color_range", "tv",
+        "-fps_mode", "passthrough", "-frames:v", str(frame_count),
+        "-movflags", "+faststart", "-f", "mp4", str(output)]
+    return command
+
+
+def _prepare_frame(source, ev, dimensions, fit):
+    """Correct source precision, then quantize/fit a single RGB24 video frame."""
+    decoded = load_source(source)
+    pixels = apply_exposure(decoded.pixels, ev)
+    if pixels.dtype.itemsize == 2:
+        display = np.empty(pixels.shape, dtype=np.uint8)
+        rows = max(1, 1_048_576 // int(np.prod(pixels.shape[1:])))
+        for start in range(0, len(pixels), rows):
+            block = pixels[start:start + rows].astype(np.uint32)
+            display[start:start + rows] = ((block + 128) // 257).astype(np.uint8)
+        pixels = display
+    image = Image.fromarray(pixels).convert("RGB")
+    if fit == "crop":
+        return ImageOps.fit(image, dimensions, method=Image.Resampling.LANCZOS).tobytes()
+    fitted = ImageOps.contain(image, dimensions, method=Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", dimensions, (0, 0, 0))
+    canvas.paste(fitted, ((dimensions[0] - fitted.width) // 2, (dimensions[1] - fitted.height) // 2))
+    return canvas.tobytes()
+
+
+def _run_attempt(executable, output, settings, encoder, sources, signatures, corrections,
+                 cancel, progress):
+    """Supervise the child while one bounded writer and two readers handle pipes.
+
+    Killing the child unblocks a writer in pipe.write. Source decode itself is
+    not interruptible, so teardown joins it before returning to avoid live workers.
+    """
+    process = subprocess.Popen(_command(executable, output, settings, encoder, len(sources)),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0, **_subprocess_options())
+    stop, writer_done = Event(), Event()
+    notices = Queue(maxsize=128)
+    errors, stderr = [], deque(maxlen=64)
+    encoded, sent, activity, preparing = [0], [0], [time.monotonic()], [False]
+
+    def notice(message):
+        try:
+            notices.put_nowait(message)
+        except Full:
+            pass
+
+    def write_frames():
+        try:
+            for index, source in enumerate(sources):
+                if stop.is_set() or cancel.is_set():
+                    break
+                preparing[0] = True
+                notice(f"Preparing frame {index + 1}/{len(sources)} via {encoder}")
+                if source_signature(source) != signatures[index]:
+                    raise ValueError(f"Source changed before render: {source.name}; analyze again")
+                frame = _prepare_frame(source, corrections[index], settings.dimensions, settings.fit)
+                if source_signature(source) != signatures[index]:
+                    raise ValueError(f"Source changed during render: {source.name}; analyze again")
+                activity[0] = time.monotonic()
+                preparing[0] = False
+                if stop.is_set() or cancel.is_set():
+                    break
+                # Raw FileIO may perform a short write; feed every byte in order.
+                view = memoryview(frame)
+                while view:
+                    if stop.is_set() or cancel.is_set():
+                        break
+                    try:
+                        written = process.stdin.write(view)
+                    except OSError as error:
+                        # Windows may report a closed child pipe as generic
+                        # OSError rather than BrokenPipeError. It is an encoder
+                        # failure, unlike an OSError reading a source image.
+                        raise BrokenPipeError("FFmpeg closed its input pipe") from error
+                    if not written:
+                        raise BrokenPipeError("FFmpeg closed its input")
+                    view = view[written:]
+                    activity[0] = time.monotonic()
+                if view:
+                    break
+                sent[0] = index + 1
+        except Exception as error:
+            errors.append(error)
+        finally:
+            preparing[0] = False
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            writer_done.set()
+
+    def read_progress():
+        for line in iter(lambda: process.stdout.readline(8192), b""):
+            activity[0] = time.monotonic()
+            text = line.decode("utf-8", "replace").strip()
+            if text.startswith("frame="):
+                try:
+                    encoded[0] = int(text.partition("=")[2])
+                except ValueError:
+                    continue
+                notice(f"Encoding via {encoder}")
+
+    def read_errors():
+        for line in iter(lambda: process.stderr.readline(8192), b""):
+            activity[0] = time.monotonic()
+            stderr.append(line.decode("utf-8", "replace").rstrip())
+
+    threads = [Thread(target=write_frames, name="AstroLapse video input"),
+               Thread(target=read_progress, name="AstroLapse video progress"),
+               Thread(target=read_errors, name="AstroLapse video errors")]
+    for thread in threads:
+        thread.start()
+    failed = True
+    try:
+        while True:
+            _check_cancel(cancel)
+            while True:
+                try:
+                    message = notices.get_nowait()
+                except Empty:
+                    break
+                progress(min(encoded[0], len(sources)), len(sources), message)
+            if errors and not isinstance(errors[0], (BrokenPipeError, OSError)):
+                raise errors[0]
+            if errors and writer_done.is_set() and process.poll() is None:
+                # A file/decode error must not leave a child waiting on input.
+                _stop_process(process)
+            if process.poll() is not None:
+                break
+            if not preparing[0] and time.monotonic() - activity[0] > _STALL_SECONDS:
+                raise FFmpegError("FFmpeg stopped making progress; render was terminated")
+            cancel.wait(0.05)
+        failed = False
+    finally:
+        stop.set()
+        if failed or process.poll() is None:
+            _stop_process(process)
+        # Closing/terminating the consumer releases a blocked pipe writer.
+        for thread in threads:
+            thread.join()
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe and not pipe.closed:
+                pipe.close()
+    _check_cancel(cancel)
+    if errors and not isinstance(errors[0], BrokenPipeError):
+        raise errors[0]
+    if process.returncode or errors:
+        detail = "\n".join(stderr)[-8000:] or "FFmpeg closed the input pipe"
+        raise FFmpegError(f"{encoder} failed (exit {process.returncode}): {detail}")
+    if sent[0] != len(sources) or encoded[0] != len(sources):
+        raise FFmpegError(f"FFmpeg frame count mismatch: supplied {sent[0]}, encoded {encoded[0]}, expected {len(sources)}")
+    if not output.is_file() or output.stat().st_size == 0:
+        raise FFmpegError("FFmpeg did not produce a video")
+    progress(len(sources), len(sources), f"Finalizing {encoder} video")
+
+
+def _destination(output_path, sources):
+    requested = Path(output_path).absolute()
+    if requested.suffix.lower() != ".mp4":
+        raise ValueError("Video output must use the .mp4 extension")
+    if os.path.lexists(requested):
+        raise FileExistsError("Video output already exists; choose a new filename")
+    parent = requested.parent.resolve(strict=True)
+    if not parent.is_dir():
+        raise ValueError("Video output parent must be an existing folder")
+    destination = parent / requested.name
+    if destination in sources:
+        raise ValueError("Video output cannot overwrite a source image")
+    return destination
+
+
+def render_video(paths, analysis, deflicker_settings, output_path, video_settings,
+                 cancel: Event, progress=lambda *args: None):
+    """Render every source frame, publishing only a complete new MP4.
+
+    Auto tries advertised NVENC first and retries CPU from frame 1 on a process
+    failure. Source/decode failures and cancellation never trigger a retry.
+    Output is 8-bit YUV420 with BT.709 primaries/matrix and preserved sRGB transfer.
+    FFmpeg writes only an owned temporary file; caller destinations are not passed
+    to the subprocess and are never overwritten.
+    """
+    _check_cancel(cancel)
+    settings = VideoSettings.from_dict(video_settings.to_dict())
+    correction_settings = DeflickerSettings.from_dict(deflicker_settings.to_dict())
+    sources = [Path(path).resolve() for path in paths]
+    if not sources:
+        raise ValueError("No source frames to render")
+    destination = _destination(output_path, sources)
+    if analysis is None:
+        raise ValueError("Analyze the sequence before rendering")
+    validated = Analysis.from_dict(analysis.to_dict(), len(sources))
+    if not validated.matches_sources(sources):
+        raise ValueError("Source files changed; analyze again before rendering")
+    corrections = calculate_corrections(validated, correction_settings)
+    failed_frames = [i + 1 for i, (frame, ev, signature) in enumerate(
+        zip(validated.frames, corrections, validated.signatures)) if frame.error or ev is None or signature is None]
+    if failed_frames:
+        raise ValueError("Cannot render failed or missing frames: " + ", ".join(map(str, failed_frames)))
+    progress(0, len(sources), "Detecting FFmpeg encoders")
+    capabilities = detect_capabilities(settings.ffmpeg_path, cancel)
+    candidates = _encoder_candidates(settings, capabilities)
+    descriptor, name = tempfile.mkstemp(prefix=".astrolapse-video-", suffix=".mp4", dir=destination.parent)
+    os.close(descriptor)
+    temporary = Path(name).resolve()
+    warnings = []
+    try:
+        for attempt, encoder in enumerate(candidates):
+            _check_cancel(cancel)
+            if not validated.matches_sources(sources):
+                raise ValueError("Source files changed before rendering; analyze again")
+            try:
+                _run_attempt(capabilities.ffmpeg_path, temporary, settings, encoder, sources,
+                    validated.signatures, corrections, cancel, progress)
+                break
+            except FFmpegError as error:
+                log.warning("Video attempt failed: %s", error)
+                _check_cancel(cancel)
+                if settings.hardware != "auto" or not encoder.endswith("_nvenc") or attempt + 1 == len(candidates):
+                    raise
+                warning = f"NVENC failed; falling back to CPU: {error}"
+                warnings.append(warning)
+                progress(0, len(sources), "NVENC unavailable; restarting with CPU")
+        _check_cancel(cancel)
+        if not validated.matches_sources(sources):
+            raise ValueError("Source files changed during render; analyze again")
+        _check_cancel(cancel)
+        if os.path.lexists(destination):
+            raise FileExistsError("Video output appeared during render; nothing was overwritten")
+        if os.name == "nt":
+            temporary.rename(destination)
+        else:
+            # link() atomically refuses an existing destination on POSIX as well.
+            os.link(temporary, destination)
+            temporary.unlink()
+        return VideoResult(str(destination), encoder, len(sources), warnings)
+    finally:
+        if temporary.exists():
+            if temporary.parent != destination.parent or not temporary.name.startswith(".astrolapse-video-"):
+                raise RuntimeError("Refusing to clean an unexpected video temporary path")
+            temporary.unlink()

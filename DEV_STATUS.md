@@ -2,7 +2,146 @@
 
 Updated: 2026-11-06 (Asia/Saigon)
 
-## Phase 2 — implemented and automated checks passing
+## Phase 4 — implemented and automated checks passing
+
+- Application version 0.4.0; no new pip dependencies. FFmpeg is an external
+  executable selected explicitly or discovered on PATH; ffprobe is test-only.
+- Render Video dialog with 1080p/4K, 24/25/30/60 FPS, H.264/H.265, pad/crop,
+  quality and Auto/NVENC/CPU settings; asynchronous supported-encoder discovery.
+- Source-depth correction followed by one-frame RGB24 streaming to FFmpeg,
+  without a full intermediate image sequence or sequence-sized RAM allocation.
+- Hidden, argument-list subprocesses, supervised pipe writer/readers, encoded
+  frame progress, cancellation, source-change checks and private output cleanup.
+- Auto retries CPU from the first frame after NVENC process failure; forced
+  NVENC reports errors. Actual encoder and fallback details are shown in the GUI.
+- Publish only a complete new MP4; existing output/source files are never passed
+  as FFmpeg output destinations. Windows final rename refuses existing paths.
+- Backward-compatible video settings persistence; opening projects does not
+  require the configured executable to exist on this machine.
+
+Verification performed on 2026-11-06:
+
+`.runtime\python\python.exe -m pytest -q`
+
+**Result: 126 passed in 25.43 seconds.** All Phase 1–3 regressions passed.
+`.runtime\python\python.exe -m compileall -q astrolapse main.py` and
+`git diff --check` also succeeded for this milestone.
+
+New coverage includes settings/legacy projects, safe FFmpeg commands, encoder
+selection/fallback, new/late output protection, errors/source changes, mocked
+blocked-pipe cancellation and subprocess termination, background GUI rendering,
+safe dialog detection/close/cancel, compact diagnostic status and setting restore.
+
+Real FFmpeg/ffprobe **8.1.1 essentials Windows build** was used for five integration
+checks (none skipped locally):
+
+- H.264/libx264 1920x1080 pad and crop, and 3840x2160 pad, at 24 FPS.
+  Each video contains eight synthetic frames; every frame was decoded and checked
+  for exact count/order, aspect behavior, dimensions, FPS and yuv420p metadata.
+  A colored edge marker distinguishes true crop from stretching.
+- H.265/libx265, three synthetic frames at 1080p/30 FPS, decoded successfully.
+- Auto H.264, three frames: advertised NVENC failed at runtime with
+  `CUDA_ERROR_NO_DEVICE`; CPU fallback completed with an explicit warning.
+- Source hashes and no-leftover-temporary-output checks passed.
+
+Successful NVIDIA encoding is **not verified**: this execution environment did
+not expose a CUDA-capable device. Advertised NVENC is not proof of runtime support.
+The 4K checks use short sequences of small generated source images; performance,
+peak RAM and long-run stability for 600 full-resolution camera frames are unverified.
+
+The video settings dialog was rendered after real encoder detection and visually
+inspected at `.runtime/phase4-render-dialog.png`. Relevant encoder summaries and
+controls fit the 650x540 dialog. Tests use Qt offscreen; native interactive GUI,
+file dialogs, actual player/display color and an executable build remain unverified.
+
+Phase 4 limitations:
+
+- External FFmpeg build/encoder availability is required. It is not bundled,
+  installed or downloaded by AstroLapse; missing executables produce clear errors.
+- Video is SDR 8-bit YUV420P limited range, BT.709 matrix/primaries and sRGB
+  transfer metadata. It is not HDR/10-bit output or a color-managed proof.
+- Correction runs at source precision; resizing occurs after 8-bit sRGB
+  quantization. Video is silent and does not carry source image EXIF/XMP metadata.
+- CPU CRF and NVENC quality values are approximate across encoders; quality 0
+  uses NVENC constant QP0 rather than CQ0 (which means automatic there).
+- Cancellation stops the child to unblock pipe writes, then waits for an active
+  source decode/correction/resize to finish. A 120-second inactivity watchdog is
+  paused while source preparation runs. A forced process exit can leave an owned
+  `.astrolapse-video-*.mp4` temporary file.
+- Auto fallback can read/process the sequence twice. NVENC does not accelerate
+  luminance analysis, source decoding or deflicker pixel processing.
+- Phase 3 input-color and metadata limitations still apply. RAW and executable
+  release packaging remain unimplemented.
+
+## Historical Phase 3 milestone — implemented and automated checks passing
+
+- Application version at this milestone was 0.3.0; no new runtime dependencies.
+- Validated enabled/strength/EV-limit settings, capped EV calculation, zero-signal
+  safeguard and unchanged integer pixels for zero-EV correction.
+- Shared linear-sRGB exposure gain with row-strip intermediates, preserving
+  unsigned 8/16-bit precision and EXIF-oriented output dimensions.
+- Background corrected preview, original/corrected selection, current EV and
+  estimated corrected graph curve; request tokens suppress stale preview results.
+- Background JPEG 8-bit / TIFF 8/16-bit export into new-only folders. Source order,
+  numbered filenames and source/EV/settings manifest are preserved.
+- Private staging, cancellation/failure cleanup, source size/mtime revalidation
+  and Windows destination rename prevent partial publication and overwrites.
+- Backward-compatible deflicker/output settings and derived EV persistence.
+- No original source file is opened for writing. Export errors stop the sequence
+  instead of silently skipping a failed frame.
+
+Verification performed on 2026-11-06:
+
+`.runtime\python\python.exe -m pytest -q`
+
+**Result: 78 passed in 21.07 seconds.** All Phase 1/2 regressions passed, with
+new coverage for EV formula/limits/strength, linear RGB gain, zero-EV identity,
+clipping, uint16 precision, EXIF orientation, known color-metadata rejection,
+JPEG/TIFF decode and output depths, metadata, new-folder protection, cancellation,
+disk errors, source changes, settings persistence and saved-EV validation.
+
+End-to-end checks generate flicker plus a gradual one-EV ramp, analyze sources,
+export real uint16 TIFFs, reanalyze output and verify residual flicker is below
+8% of its original standard deviation in the interior test region while retaining
+the ramp slope. A separate 600-frame mixed JPEG/TIFF test imports/analyzes/exports
+all frames, compares oriented source pixels against every output at zero strength,
+and verifies source hashes and exact output order. These are small synthetic
+images, not full-resolution camera performance measurements.
+
+GUI checks cover actual original/corrected pixels, strength=0, disable/reset,
+settings restore, stale-preview suppression, background image export with an
+active GUI timer, errors/cancellation and nonblocking close during active preview.
+An offscreen 100-frame synthetic night-sky sequence was rendered and visually
+inspected at `.runtime/phase3-gui-agent-preview.png`; controls and graph fit the
+1200x800 layout. Native interactive Windows testing remains unverified.
+
+`.runtime\python\python.exe -m compileall -q astrolapse main.py` and
+`git diff --check` also succeeded for the Phase 3 milestone.
+
+Phase 3 limitations:
+
+- Correction assumes sRGB and rejects all embedded ICC profiles plus known
+  non-sRGB transfer/primaries declarations. Untagged linear TIFF cannot be
+  inferred; convert copies to untagged sRGB first.
+- Global smoothing remains scene-dependent. Exposure clips bright pixels;
+  no tone mapping/highlight reconstruction is applied. Green graph values are
+  estimates before clipping/quantization, not remeasured output statistics.
+- Original preview uses JPEG cache; corrected preview reads sources, so small
+  compression differences can be visible. Corrected preview is not color-managed.
+- Metadata retention is partial: JPEG normalized EXIF where practical; TIFF safe
+  text tags from JPEG/PNG sources. TIFF source EXIF/XMP/GPS/MakerNotes preservation
+  is not guaranteed. Only the first TIFF page is processed.
+- Full source/output arrays remain one-frame allocations; full-resolution peak
+  RAM, decode time and extended camera-sequence stress testing are unverified.
+- Cancellation waits for active frame processing and staging cleanup. A forced
+  process termination may leave private staging folders. Export requires disk
+  space for the complete sequence and refuses existing destination folders.
+- Source size/mtime invalidation is not a content hash. Windows no-overwrite
+  directory rename behavior is used; cross-platform publication is unverified.
+- Video rendering was subsequently added in Phase 4 above; RAW integration and
+  executable release packaging remain outstanding.
+
+## Historical Phase 2 milestone — implemented and automated checks passing
 
 - Background cancellable per-frame luminance analysis, with progress and live navigation.
 - Linear sRGB luminance from bounded source samples, independent of lossy display previews.
@@ -12,7 +151,7 @@ Updated: 2026-11-06 (Asia/Saigon)
   trends at boundaries. Failed frames retain positions and split target curves.
 - Clickable Qt luminance chart, current-frame cursor, statistics and error details.
 - Backward-compatible project analysis/settings persistence and size/mtime invalidation.
-- No new dependencies. Application version is now 0.2.0.
+- No new dependencies. Application version at this milestone was 0.2.0.
 
 Verification performed on 2026-11-06:
 
@@ -44,8 +183,8 @@ Analysis limitations:
   Sampling can miss small features. Source size/mtime checks are not content hashes.
 - Global brightness cannot reliably classify every scene cut/cloud/illumination
   event. Mostly black/clipped frames are flagged. Short segments smooth weakly.
-- Cancellation waits for the current decode or smoothing pass. No pixel exposure
-  correction, corrected export, video, RAW or packaged executable yet.
+- Cancellation waits for the current decode or smoothing pass. Pixel exposure
+  correction and image export were subsequently added in Phase 3 above.
 
 ## Phase 1 — implemented and automated checks passing
 
@@ -103,8 +242,7 @@ cache temporary-file collisions; source overwrite risk; excessive sidebar width.
 
 ## Subsequent phases — not started
 
-- Phase 3: deflicker, EV correction, comparison and corrected image export.
-- Phase 4: FFmpeg video rendering and encoder detection.
 - Phase 5: RAW integration, compatibility validation and release packaging.
 
-Recommended milestone commit: `Add Phase 2 linear luminance analysis and interactive target graph`.
+Phases 3–4 milestone commit message:
+`Add deflicker image export and FFmpeg video rendering`.

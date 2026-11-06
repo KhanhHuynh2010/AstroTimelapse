@@ -12,8 +12,16 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
 from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
 from astrolapse.core.luminance_analyzer import Analysis, analyze_sequence, smooth_brightness
+from astrolapse.core.luminance_analyzer import source_signature
+from astrolapse.core.deflicker_engine import (DeflickerSettings, calculate_corrections,
+                                             load_corrected_preview)
+from astrolapse.export.image_exporter import ExportSettings, export_sequence
+from astrolapse.export.video_encoder import VideoSettings, render_video
 from .image_viewer import ImageViewer
 from .luminance_chart import LuminanceChart
+from .deflicker_panel import DeflickerPanel
+from .export_dialog import ImageExportDialog
+from .video_dialog import VideoRenderDialog
 
 log = logging.getLogger(__name__)
 
@@ -42,19 +50,30 @@ class ImportWorker(QThread):
 class PreviewWorker(QThread):
     result = Signal(int, object, str)
 
-    def __init__(self, index, path, cache):
+    def __init__(self, token, path, cache, ev=None, signature=None):
         super().__init__()
-        self.index, self.path, self.cache = index, path, cache
+        self.token, self.path, self.cache = token, path, cache
+        self.ev, self.signature = ev, signature
 
     def run(self):
         try:
-            image = QImage(str(self.cache.get(Path(self.path))))
+            if self.ev is None:
+                image = QImage(str(self.cache.get(Path(self.path))))
+            else:
+                if self.signature != source_signature(self.path):
+                    raise ValueError("Source changed since analysis; analyze again")
+                preview = load_corrected_preview(Path(self.path), self.ev).convert("RGB")
+                if self.signature != source_signature(self.path):
+                    raise ValueError("Source changed during preview; analyze again")
+                pixels = preview.tobytes()
+                image = QImage(pixels, preview.width, preview.height,
+                               preview.width * 3, QImage.Format.Format_RGB888).copy()
             if image.isNull():
                 raise ValueError("Cannot decode cached preview")
-            self.result.emit(self.index, image, "")
+            self.result.emit(self.token, image, "")
         except Exception as error:
             log.exception("Preview failed: %s", self.path)
-            self.result.emit(self.index, QImage(), str(error))
+            self.result.emit(self.token, QImage(), str(error))
 
 
 class AnalysisWorker(QThread):
@@ -84,10 +103,61 @@ class AnalysisWorker(QThread):
             self.error.emit(str(error))
 
 
+class ExportWorker(QThread):
+    progress = Signal(int, int, str)
+    result = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, sequence, destination, settings):
+        super().__init__()
+        self.paths = list(sequence.frames)
+        self.analysis = sequence.analysis
+        self.deflicker_settings = DeflickerSettings.from_dict(sequence.deflicker_settings.to_dict())
+        self.destination, self.settings = Path(destination), settings
+        self.cancel = Event()
+
+    def run(self):
+        try:
+            result = export_sequence(self.paths, self.analysis, self.deflicker_settings,
+                                     self.destination, self.settings, self.cancel, self.progress.emit)
+            self.result.emit(result)
+        except Cancelled:
+            pass
+        except Exception as error:
+            log.exception("Image export failed")
+            self.error.emit(str(error))
+
+
+class VideoWorker(QThread):
+    progress = Signal(int, int, str)
+    result = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, sequence, destination, settings):
+        super().__init__()
+        self.paths = list(sequence.frames)
+        self.analysis = sequence.analysis
+        self.deflicker_settings = DeflickerSettings.from_dict(sequence.deflicker_settings.to_dict())
+        self.destination = Path(destination)
+        self.settings = VideoSettings.from_dict(settings.to_dict())
+        self.cancel = Event()
+
+    def run(self):
+        try:
+            result = render_video(self.paths, self.analysis, self.deflicker_settings,
+                                  self.destination, self.settings, self.cancel, self.progress.emit)
+            self.result.emit(result)
+        except Cancelled:
+            pass
+        except Exception as error:
+            log.exception("Video render failed")
+            self.error.emit(str(error))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cache_root=None):
         super().__init__()
-        self.setWindowTitle("AstroLapse — Luminance analysis")
+        self.setWindowTitle("AstroLapse — Timelapse editor")
         self.resize(1200, 800)
         root = cache_root or Path(QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.CacheLocation)) / "previews"
@@ -98,11 +168,20 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.import_worker = None
         self.analysis_worker = None
+        self.export_worker = None
+        self.export_outcome = None
+        self.video_worker = None
+        self.video_outcome = None
         self.pending_analysis = None
         self.pending_window = 21
         self.pending_warnings = []
+        self.pending_deflicker = None
+        self.pending_export_settings = None
+        self.pending_video_settings = None
         self.preview_worker = None
         self.pending_preview = None
+        self.preview_token = 0
+        self.corrections = []
         self.restore_index = 0
         self.pending_project = None
         self.thumbnails = []
@@ -122,6 +201,12 @@ class MainWindow(QMainWindow):
         self.analyze_action = QAction("Analyze", self)
         self.analyze_action.triggered.connect(lambda: self.start_analysis())
         toolbar.addAction(self.analyze_action)
+        self.export_action = QAction("Export Images", self)
+        self.export_action.triggered.connect(self.export_images)
+        toolbar.addAction(self.export_action)
+        self.render_action = QAction("Render Video", self)
+        self.render_action.triggered.connect(self.render_images)
+        toolbar.addAction(self.render_action)
         splitter = QSplitter()
         left = QWidget()
         left.setMinimumWidth(240)
@@ -161,7 +246,9 @@ class MainWindow(QMainWindow):
         self.smoothing.setValue(21)
         self.smoothing.editingFinished.connect(self.smoothing_changed)
         analysis_controls.addWidget(self.smoothing)
-        analysis_controls.addWidget(QLabel("Assumes sRGB; embedded profiles are not transformed."), 1)
+        analysis_note = QLabel("Analysis assumes sRGB; correction rejects embedded ICC profiles.")
+        analysis_note.setWordWrap(True)
+        analysis_controls.addWidget(analysis_note, 1)
         content.addLayout(analysis_controls)
         self.chart = LuminanceChart()
         self.chart.frame_selected.connect(self.navigate)
@@ -169,9 +256,13 @@ class MainWindow(QMainWindow):
         self.analysis_info = QLabel("No analysis yet")
         self.analysis_info.setWordWrap(True)
         content.addWidget(self.analysis_info)
+        self.deflicker = DeflickerPanel()
+        self.deflicker.settings_changed.connect(self.deflicker_changed)
+        self.deflicker.mode_changed.connect(self.request_preview)
         splitter.addWidget(left)
         splitter.addWidget(right)
-        splitter.setSizes([300, 900])
+        splitter.addWidget(self.deflicker)
+        splitter.setSizes([260, 740, 200])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         self.setCentralWidget(splitter)
@@ -194,12 +285,17 @@ class MainWindow(QMainWindow):
 
     def update_controls(self):
         importing = self.import_worker is not None
-        busy = importing or self.analysis_worker is not None
+        busy = importing or self.analysis_worker is not None or self.export_worker is not None or self.video_worker is not None
         count = len(self.sequence.frames) if self.sequence else 0
         for action in self.actions:
             action.setEnabled(not busy)
         self.actions[3].setEnabled(bool(count) and not busy)
         self.analyze_action.setEnabled(bool(count) and not busy)
+        analyzed = bool(self.sequence and self.sequence.analysis)
+        self.export_action.setEnabled(analyzed and bool(self.corrections) and
+                                      all(ev is not None for ev in self.corrections) and not busy)
+        self.render_action.setEnabled(self.export_action.isEnabled())
+        self.deflicker.setEnabled(analyzed and not busy)
         self.smoothing.setEnabled(bool(count) and not busy)
         self.browser.setEnabled(not importing)
         self.chart.setEnabled(not importing)
@@ -218,7 +314,7 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Discard
 
     def new_project(self):
-        if self.import_worker or self.analysis_worker:
+        if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         if not self.confirm_discard():
             return
@@ -226,6 +322,8 @@ class MainWindow(QMainWindow):
         self.current = 0
         self.project_path = None
         self.pending_preview = None
+        self.preview_token += 1
+        self.corrections = []
         self.dirty = False
         self.browser.clear()
         self.slider.setRange(0, 0)
@@ -234,8 +332,14 @@ class MainWindow(QMainWindow):
         self.frame_label.setText("0 / 0")
         self.viewer.message("Import an image folder to begin")
         self.chart.set_analysis(None)
+        self.chart.set_corrected(None)
         self.analysis_info.setText("No analysis yet")
         self.set_smoothing(21)
+        self.deflicker.set_settings(DeflickerSettings())
+        self.deflicker.mode.blockSignals(True)
+        self.deflicker.mode.setCurrentIndex(0)
+        self.deflicker.mode.blockSignals(False)
+        self.deflicker.ev_label.setText("Analyze to calculate correction")
         self.update_controls()
 
     def import_folder(self):
@@ -244,11 +348,15 @@ class MainWindow(QMainWindow):
             self.start_import(Path(folder))
 
     def start_import(self, folder, ordered=None, current=0, project=None,
-                     analysis=None, smoothing_window=21, warnings=None):
-        if self.import_worker is not None or self.analysis_worker is not None:
+                     analysis=None, smoothing_window=21, warnings=None,
+                     deflicker_settings=None, export_settings=None, video_settings=None):
+        if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         self.pending_analysis, self.pending_window = analysis, smoothing_window
         self.pending_warnings = list(warnings or [])
+        self.pending_deflicker = deflicker_settings
+        self.pending_export_settings = export_settings
+        self.pending_video_settings = video_settings
         self.restore_index, self.pending_project = current, project
         self.thumbnails = []
         self.import_worker = ImportWorker(folder, self.cache, ordered)
@@ -272,6 +380,9 @@ class MainWindow(QMainWindow):
     def import_complete(self, sequence):
         self.sequence = sequence
         sequence.smoothing_window = self.pending_window
+        sequence.deflicker_settings = self.pending_deflicker or DeflickerSettings()
+        sequence.export_settings = self.pending_export_settings or ExportSettings()
+        sequence.video_settings = self.pending_video_settings or VideoSettings()
         if self.pending_analysis and self.pending_analysis.matches_sources(sequence.frames):
             sequence.analysis = self.pending_analysis
         elif self.pending_analysis:
@@ -280,6 +391,12 @@ class MainWindow(QMainWindow):
         self.pending_analysis = None
         self.set_smoothing(sequence.smoothing_window)
         self.chart.set_analysis(sequence.analysis)
+        self.deflicker.set_settings(sequence.deflicker_settings)
+        if self.pending_project is None:
+            self.deflicker.mode.blockSignals(True)
+            self.deflicker.mode.setCurrentIndex(0)
+            self.deflicker.mode.blockSignals(False)
+        self.refresh_corrections()
         self.project_path = self.pending_project
         self.dirty = self.project_path is None
         self.browser.blockSignals(True)
@@ -314,7 +431,7 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def cancel_import(self):
-        worker = self.import_worker or self.analysis_worker
+        worker = self.import_worker or self.analysis_worker or self.export_worker or self.video_worker
         if worker:
             worker.cancel.set()
             self.statusBar().showMessage("Cancelling after the current image…")
@@ -325,7 +442,7 @@ class MainWindow(QMainWindow):
         self.smoothing.blockSignals(False)
 
     def smoothing_changed(self):
-        if not self.sequence or self.import_worker or self.analysis_worker:
+        if not self.sequence or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         value = self.smoothing.value()
         value = value if value % 2 else min(value + 1, 501)
@@ -339,7 +456,7 @@ class MainWindow(QMainWindow):
             self.dirty = True
 
     def start_analysis(self, reuse=False):
-        if not self.sequence or self.import_worker or self.analysis_worker:
+        if not self.sequence or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         value = self.smoothing.value()
         value = value if value % 2 else min(value + 1, 501)
@@ -369,8 +486,10 @@ class MainWindow(QMainWindow):
         self.sequence.analysis = analysis
         self.sequence.smoothing_window = analysis.window
         self.chart.set_analysis(analysis)
+        self.refresh_corrections()
         self.dirty = True
         self.update_analysis_info()
+        self.request_preview()
 
     def analysis_finished(self):
         worker = self.analysis_worker
@@ -382,13 +501,145 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Analysis cancelled" if worker.cancel.is_set() else "Ready")
         self.update_controls()
 
+    def refresh_corrections(self):
+        analysis = self.sequence.analysis if self.sequence else None
+        self.corrections = calculate_corrections(analysis, self.sequence.deflicker_settings) if analysis else []
+        estimated = [None if ev is None or frame.brightness is None else frame.brightness * 2 ** ev
+                     for frame, ev in zip(analysis.frames, self.corrections)] if analysis else None
+        self.chart.set_corrected(estimated)
+
+    def deflicker_changed(self):
+        if not self.sequence or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
+            return
+        self.sequence.deflicker_settings = self.deflicker.settings()
+        self.refresh_corrections()
+        self.dirty = True
+        self.update_analysis_info()
+        self.request_preview()
+
+    def export_images(self):
+        if not self.sequence or not self.sequence.analysis:
+            return
+        dialog = ImageExportDialog(self.sequence.folder, self.sequence.export_settings, self)
+        if dialog.exec():
+            self.start_export(dialog.destination(), dialog.settings())
+
+    def start_export(self, destination, settings=None):
+        if not self.sequence or not self.sequence.analysis or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
+            return
+        settings = settings or self.sequence.export_settings
+        self.sequence.export_settings = settings
+        self.dirty = True
+        self.export_outcome = None
+        self.export_worker = ExportWorker(self.sequence, destination, settings)
+        self.export_worker.progress.connect(self.export_progress)
+        self.export_worker.result.connect(self.export_complete)
+        self.export_worker.error.connect(self.export_error)
+        self.export_worker.finished.connect(self.export_finished)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_button.setText("Cancel export")
+        self.cancel_button.show()
+        self.statusBar().showMessage("Exporting corrected images…")
+        self.update_controls()
+        self.export_worker.start()
+
+    def export_progress(self, done, total, filename):
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+        self.statusBar().showMessage(f"Exporting {done}/{total}: {filename}")
+
+    def export_complete(self, result):
+        self.export_outcome = f"Exported {result.count} frames to {self.export_worker.destination}"
+
+    def export_error(self, message):
+        self.export_outcome = "Image export failed"
+        self.show_error(message)
+
+    def export_finished(self):
+        worker = self.export_worker
+        self.export_worker = None
+        worker.deleteLater()
+        self.progress.hide()
+        self.cancel_button.hide()
+        self.statusBar().showMessage(self.export_outcome or
+                                    ("Export cancelled" if worker.cancel.is_set() else "Export finished"))
+        self.update_controls()
+
+    def render_images(self):
+        if not self.sequence or not self.sequence.analysis:
+            return
+        dialog = VideoRenderDialog(self.sequence.folder, self.sequence.video_settings, self)
+        if dialog.exec():
+            self.start_video_render(dialog.destination(), dialog.settings())
+
+    def start_video_render(self, destination, settings=None):
+        if not self.sequence or not self.sequence.analysis or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
+            return
+        settings = settings or self.sequence.video_settings
+        self.sequence.video_settings = VideoSettings.from_dict(settings.to_dict())
+        self.dirty = True
+        self.video_outcome = None
+        self.statusBar().setToolTip("")
+        self.video_worker = VideoWorker(self.sequence, destination, self.sequence.video_settings)
+        self.video_worker.progress.connect(self.video_progress)
+        self.video_worker.result.connect(self.video_complete)
+        self.video_worker.error.connect(self.video_error)
+        self.video_worker.finished.connect(self.video_finished)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_button.setText("Cancel render")
+        self.cancel_button.show()
+        self.statusBar().showMessage("Preparing video render…")
+        self.update_controls()
+        self.video_worker.start()
+
+    def video_progress(self, done, total, message):
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+        self.statusBar().showMessage(f"Video {done}/{total}: {message}")
+
+    def video_complete(self, result):
+        self.video_outcome = f"Rendered {result.frame_count} frames with {result.encoder} to {result.path}"
+        details = self.video_outcome
+        if result.warnings:
+            details += "\n\n" + "\n\n".join(result.warnings)
+            cpu_fallback = result.encoder in {"libx264", "libx265"} and any(
+                "nvenc" in warning.lower() for warning in result.warnings)
+            summary = "CPU fallback" if cpu_fallback else f"{len(result.warnings)} render warning(s)"
+            self.video_outcome += f" | {summary}; details in tooltip"
+            for warning in result.warnings:
+                log.warning("Video render warning: %s", warning)
+        self.statusBar().setToolTip(details)
+
+    def video_error(self, message):
+        self.video_outcome = "Video render failed"
+        self.statusBar().setToolTip("")
+        self.show_error(message)
+
+    def video_finished(self):
+        worker = self.video_worker
+        self.video_worker = None
+        worker.deleteLater()
+        self.progress.hide()
+        self.cancel_button.hide()
+        if self.video_outcome is None:
+            self.statusBar().setToolTip("")
+        self.statusBar().showMessage(self.video_outcome or
+                                    ("Video render cancelled" if worker.cancel.is_set() else "Video render finished"))
+        self.update_controls()
+
     def update_analysis_info(self):
         analysis = self.sequence.analysis if self.sequence else None
         if not analysis:
             self.analysis_info.setText("No analysis yet")
             self.analysis_info.setToolTip("")
+            self.deflicker.ev_label.setText("Analyze to calculate correction")
             return
         frame = analysis.frames[self.current]
+        ev = self.corrections[self.current] if self.corrections else None
+        self.deflicker.ev_label.setText("Correction unavailable for this frame" if ev is None else
+                                       f"Frame correction: {ev:+.3f} EV")
         errors = [f"Frame {i + 1}: {f.error}" for i, f in enumerate(analysis.frames) if f.error]
         unreliable = sum(not f.error and (f.dark_fraction > 0.5 or f.clipped_fraction > 0.05)
                          for f in analysis.frames)
@@ -414,23 +665,38 @@ class MainWindow(QMainWindow):
         self.frame_label.setText(f"{index + 1} / {len(self.sequence.frames)}")
         self.chart.set_current(index)
         self.update_analysis_info()
-        self.pending_preview = (index, self.sequence.frames[index])
-        self.viewer.message("Loading preview…")
-        self.start_preview()
+        self.request_preview()
         self.update_controls()
+
+    def request_preview(self):
+        self.preview_token += 1
+        if not self.sequence:
+            self.pending_preview = None
+            return
+        ev, signature = None, None
+        if self.deflicker.corrected():
+            ev = self.corrections[self.current] if self.corrections else None
+            if ev is None:
+                self.pending_preview = None
+                self.viewer.message("Correction unavailable. Analyze a readable frame first.")
+                return
+            signature = self.sequence.analysis.signatures[self.current]
+        self.pending_preview = (self.preview_token, self.sequence.frames[self.current], ev, signature)
+        self.viewer.message("Loading corrected preview…" if ev is not None else "Loading original preview…")
+        self.start_preview()
 
     def start_preview(self):
         if self.preview_worker or self.pending_preview is None:
             return
-        index, path = self.pending_preview
+        token, path, ev, signature = self.pending_preview
         self.pending_preview = None
-        self.preview_worker = PreviewWorker(index, path, self.cache)
+        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature)
         self.preview_worker.result.connect(self.preview_complete)
         self.preview_worker.finished.connect(self.preview_finished)
         self.preview_worker.start()
 
-    def preview_complete(self, index, image, error):
-        if self.sequence and index == self.current and self.pending_preview is None:
+    def preview_complete(self, token, image, error):
+        if self.sequence and token == self.preview_token and self.pending_preview is None:
             if error:
                 self.viewer.message(f"Frame unavailable\n{error}")
             else:
@@ -475,7 +741,8 @@ class MainWindow(QMainWindow):
                 path = Path(filename)
                 sequence, current = load_project(path)
                 self.start_import(Path(sequence.folder), sequence.frames, current, path,
-                                  sequence.analysis, sequence.smoothing_window, sequence.warnings)
+                                  sequence.analysis, sequence.smoothing_window, sequence.warnings,
+                                  sequence.deflicker_settings, sequence.export_settings, sequence.video_settings)
             except Exception as error:
                 log.exception("Open failed")
                 self.show_error(str(error))
@@ -484,17 +751,21 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "AstroLapse", message)
 
     def closeEvent(self, event):
-        if self.import_worker or self.analysis_worker:
+        if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             self.cancel_import()
             self.statusBar().showMessage("Background work is stopping. Close again after it finishes.")
+            event.ignore()
+            return
+        if self.preview_worker:
+            self.pending_preview = None
+            self.preview_token += 1
+            self.statusBar().showMessage("Preview is stopping. Close again after it finishes.")
             event.ignore()
             return
         if not self.confirm_discard():
             event.ignore()
             return
         self.pending_preview = None
-        if self.preview_worker:
-            self.preview_worker.wait()
         event.accept()
 
 

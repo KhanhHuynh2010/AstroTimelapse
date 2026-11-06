@@ -11,8 +11,9 @@ class LuminanceChart(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(160)
+        self.setMinimumHeight(180)
         self.analysis = None
+        self.corrected = None
         self.current = 0
 
     def set_analysis(self, analysis):
@@ -23,8 +24,12 @@ class LuminanceChart(QWidget):
         self.current = index
         self.update()
 
+    def set_corrected(self, values):
+        self.corrected = values
+        self.update()
+
     def plot_rect(self):
-        return QRectF(65, 35, max(1, self.width() - 85), max(1, self.height() - 65))
+        return QRectF(65, 50, max(1, self.width() - 85), max(1, self.height() - 80))
 
     def mousePressEvent(self, event):
         rect = self.plot_rect()
@@ -38,11 +43,14 @@ class LuminanceChart(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.plot_rect()
         painter.setPen(QColor("#c4cedb"))
-        painter.drawText(10, 20, "Luminance (EV)   Blue: measured   Gold: target   Click to navigate")
+        painter.drawText(10, 18, "Luminance (EV)   Blue: measured   Gold: target")
+        painter.drawText(10, 36, "Green: corrected estimate before clipping   Click to navigate")
         if not self.analysis:
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Analyze the sequence to display brightness")
             return
-        curves = ([frame.brightness for frame in self.analysis.frames], self.analysis.target)
+        curves = [[frame.brightness for frame in self.analysis.frames], self.analysis.target]
+        if self.corrected is not None and len(self.corrected) == len(self.analysis.frames):
+            curves.append(self.corrected)
         values = [math.log2(max(v, 1e-10)) for curve in curves for v in curve if v is not None]
         if not values:
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No readable frames; inspect analysis warnings")
@@ -61,7 +69,7 @@ class LuminanceChart(QWidget):
             y = rect.top() + step / 3 * rect.height()
             painter.drawLine(int(rect.left()), int(y), int(rect.right()), int(y))
             painter.drawText(5, int(y + 4), f"{high - step / 3 * (high - low):.1f}")
-        for curve, color in zip(curves, ("#71b7ff", "#f0c76b")):
+        for curve, color in zip(curves, ("#71b7ff", "#f0c76b", "#76d6a1")):
             path = QPainterPath()
             connected = False
             painter.setPen(QPen(QColor(color), 1.8))

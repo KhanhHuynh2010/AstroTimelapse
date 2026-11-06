@@ -14,12 +14,31 @@ from .image_loader import dimensions, load_preview
 
 if TYPE_CHECKING:
     from .luminance_analyzer import Analysis
+    from .deflicker_engine import DeflickerSettings
+    from astrolapse.export.image_exporter import ExportSettings
+    from astrolapse.export.video_encoder import VideoSettings
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
 
 class Cancelled(Exception):
     pass
+
+
+def _default_deflicker_settings():
+    # Lazy imports keep the processing modules independent of import order.
+    from .deflicker_engine import DeflickerSettings
+    return DeflickerSettings()
+
+
+def _default_export_settings():
+    from astrolapse.export.image_exporter import ExportSettings
+    return ExportSettings()
+
+
+def _default_video_settings():
+    from astrolapse.export.video_encoder import VideoSettings
+    return VideoSettings()
 
 
 @dataclass
@@ -30,6 +49,9 @@ class Sequence:
     warnings: list[str] = field(default_factory=list)
     analysis: "Analysis | None" = None
     smoothing_window: int = 21
+    deflicker_settings: "DeflickerSettings" = field(default_factory=_default_deflicker_settings)
+    export_settings: "ExportSettings" = field(default_factory=_default_export_settings)
+    video_settings: "VideoSettings" = field(default_factory=_default_video_settings)
 
 
 def natural_key(path):
