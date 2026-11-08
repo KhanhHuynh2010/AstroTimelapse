@@ -17,13 +17,20 @@ from astrolapse.core.deflicker_engine import (DeflickerSettings, calculate_corre
                                              load_corrected_preview)
 from astrolapse.export.image_exporter import ExportSettings, export_sequence
 from astrolapse.export.video_encoder import VideoSettings, render_video
+from astrolapse.core.raw_decoder import RawSettings, RAW_EXTENSIONS
 from .image_viewer import ImageViewer
 from .luminance_chart import LuminanceChart
 from .deflicker_panel import DeflickerPanel
 from .export_dialog import ImageExportDialog
 from .video_dialog import VideoRenderDialog
+from .raw_dialog import RawSettingsDialog
 
 log = logging.getLogger(__name__)
+
+
+def _raw_options(paths, settings):
+    """Keep the existing non-RAW worker API while forwarding RAW snapshots."""
+    return {"raw_settings": settings} if any(Path(path).suffix.lower() in RAW_EXTENSIONS for path in paths) else {}
 
 
 class ImportWorker(QThread):
@@ -31,15 +38,16 @@ class ImportWorker(QThread):
     result = Signal(object)
     error = Signal(str)
 
-    def __init__(self, folder, cache, ordered=None):
+    def __init__(self, folder, cache, ordered=None, raw_settings=None):
         super().__init__()
         self.folder, self.cache, self.ordered = folder, cache, ordered
+        self.raw_settings = raw_settings
         self.cancel = Event()
 
     def run(self):
         try:
             self.result.emit(scan(self.folder, self.cache, self.cancel,
-                                  self.progress.emit, self.ordered))
+                                  self.progress.emit, self.ordered, raw_settings=self.raw_settings))
         except Cancelled:
             pass
         except Exception as error:
@@ -50,10 +58,11 @@ class ImportWorker(QThread):
 class PreviewWorker(QThread):
     result = Signal(int, object, str)
 
-    def __init__(self, token, path, cache, ev=None, signature=None):
+    def __init__(self, token, path, cache, ev=None, signature=None, raw_key=None):
         super().__init__()
         self.token, self.path, self.cache = token, path, cache
         self.ev, self.signature = ev, signature
+        self.raw_key = raw_key
 
     def run(self):
         try:
@@ -62,9 +71,14 @@ class PreviewWorker(QThread):
             else:
                 if self.signature != source_signature(self.path):
                     raise ValueError("Source changed since analysis; analyze again")
-                preview = load_corrected_preview(Path(self.path), self.ev).convert("RGB")
+                if Path(self.path).suffix.lower() in RAW_EXTENSIONS and self.cache.raw_settings.cache_key() != self.raw_key:
+                    raise ValueError("RAW processing profile changed; analyze again")
+                preview = load_corrected_preview(Path(self.path), self.ev,
+                    **_raw_options([self.path], self.cache.raw_settings)).convert("RGB")
                 if self.signature != source_signature(self.path):
                     raise ValueError("Source changed during preview; analyze again")
+                if Path(self.path).suffix.lower() in RAW_EXTENSIONS and self.cache.raw_settings.cache_key() != self.raw_key:
+                    raise ValueError("RAW processing profile changed; analyze again")
                 pixels = preview.tobytes()
                 image = QImage(pixels, preview.width, preview.height,
                                preview.width * 3, QImage.Format.Format_RGB888).copy()
@@ -81,19 +95,22 @@ class AnalysisWorker(QThread):
     result = Signal(object)
     error = Signal(str)
 
-    def __init__(self, paths, window, previous=None):
+    def __init__(self, paths, window, previous=None, raw_settings=None):
         super().__init__()
         self.paths, self.window, self.previous = list(paths), window, previous
+        self.raw_settings = raw_settings
         self.cancel = Event()
 
     def run(self):
         try:
-            if self.previous and self.previous.matches_sources(self.paths):
+            if self.previous and self.previous.matches_sources(self.paths, **_raw_options(self.paths, self.raw_settings)):
                 analysis = Analysis(self.previous.frames,
                     smooth_brightness([f.brightness for f in self.previous.frames], self.window),
-                    self.previous.signatures, self.window)
+                    self.previous.signatures, self.window,
+                    raw_settings_key=getattr(self.previous, "raw_settings_key", None))
             else:
-                analysis = analyze_sequence(self.paths, self.cancel, self.progress.emit, self.window)
+                analysis = analyze_sequence(self.paths, self.cancel, self.progress.emit, self.window,
+                                            **_raw_options(self.paths, self.raw_settings))
             if not self.cancel.is_set():
                 self.result.emit(analysis)
         except Cancelled:
@@ -112,6 +129,7 @@ class ExportWorker(QThread):
         super().__init__()
         self.paths = list(sequence.frames)
         self.analysis = sequence.analysis
+        self.raw_settings = sequence.raw_settings
         self.deflicker_settings = DeflickerSettings.from_dict(sequence.deflicker_settings.to_dict())
         self.destination, self.settings = Path(destination), settings
         self.cancel = Event()
@@ -119,7 +137,8 @@ class ExportWorker(QThread):
     def run(self):
         try:
             result = export_sequence(self.paths, self.analysis, self.deflicker_settings,
-                                     self.destination, self.settings, self.cancel, self.progress.emit)
+                                     self.destination, self.settings, self.cancel, self.progress.emit,
+                                     **_raw_options(self.paths, self.raw_settings))
             self.result.emit(result)
         except Cancelled:
             pass
@@ -137,6 +156,7 @@ class VideoWorker(QThread):
         super().__init__()
         self.paths = list(sequence.frames)
         self.analysis = sequence.analysis
+        self.raw_settings = sequence.raw_settings
         self.deflicker_settings = DeflickerSettings.from_dict(sequence.deflicker_settings.to_dict())
         self.destination = Path(destination)
         self.settings = VideoSettings.from_dict(settings.to_dict())
@@ -145,7 +165,8 @@ class VideoWorker(QThread):
     def run(self):
         try:
             result = render_video(self.paths, self.analysis, self.deflicker_settings,
-                                  self.destination, self.settings, self.cancel, self.progress.emit)
+                                  self.destination, self.settings, self.cancel, self.progress.emit,
+                                  **_raw_options(self.paths, self.raw_settings))
             self.result.emit(result)
         except Cancelled:
             pass
@@ -161,7 +182,11 @@ class MainWindow(QMainWindow):
         self.resize(1200, 800)
         root = cache_root or Path(QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.CacheLocation)) / "previews"
-        self.cache = PreviewCache(Path(root))
+        self.raw_settings = RawSettings()
+        self.cache = PreviewCache(Path(root), raw_settings=self.raw_settings)
+        self.pending_cache = None
+        self.pending_raw_settings = None
+        self.pending_dirty = False
         self.sequence = None
         self.current = 0
         self.project_path = None
@@ -207,6 +232,9 @@ class MainWindow(QMainWindow):
         self.render_action = QAction("Render Video", self)
         self.render_action.triggered.connect(self.render_images)
         toolbar.addAction(self.render_action)
+        self.raw_action = QAction("RAW Settings", self)
+        self.raw_action.triggered.connect(self.edit_raw_settings)
+        toolbar.addAction(self.raw_action)
         splitter = QSplitter()
         left = QWidget()
         left.setMinimumWidth(240)
@@ -295,6 +323,7 @@ class MainWindow(QMainWindow):
         self.export_action.setEnabled(analyzed and bool(self.corrections) and
                                       all(ev is not None for ev in self.corrections) and not busy)
         self.render_action.setEnabled(self.export_action.isEnabled())
+        self.raw_action.setEnabled(not busy)
         self.deflicker.setEnabled(analyzed and not busy)
         self.smoothing.setEnabled(bool(count) and not busy)
         self.browser.setEnabled(not importing)
@@ -349,7 +378,8 @@ class MainWindow(QMainWindow):
 
     def start_import(self, folder, ordered=None, current=0, project=None,
                      analysis=None, smoothing_window=21, warnings=None,
-                     deflicker_settings=None, export_settings=None, video_settings=None):
+                     deflicker_settings=None, export_settings=None, video_settings=None,
+                     raw_settings=None, mark_dirty=False):
         if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         self.pending_analysis, self.pending_window = analysis, smoothing_window
@@ -357,9 +387,12 @@ class MainWindow(QMainWindow):
         self.pending_deflicker = deflicker_settings
         self.pending_export_settings = export_settings
         self.pending_video_settings = video_settings
+        self.pending_raw_settings = raw_settings if raw_settings is not None else self.raw_settings
+        self.pending_dirty = mark_dirty
+        self.pending_cache = PreviewCache(self.cache.root, raw_settings=self.pending_raw_settings)
         self.restore_index, self.pending_project = current, project
         self.thumbnails = []
-        self.import_worker = ImportWorker(folder, self.cache, ordered)
+        self.import_worker = ImportWorker(folder, self.pending_cache, ordered, self.pending_raw_settings)
         self.import_worker.progress.connect(self.import_progress)
         self.import_worker.result.connect(self.import_complete)
         self.import_worker.error.connect(self.show_error)
@@ -378,15 +411,21 @@ class MainWindow(QMainWindow):
         self.progress.setValue(done)
 
     def import_complete(self, sequence):
+        if self.import_worker.cancel.is_set():
+            return
         self.sequence = sequence
+        sequence.raw_settings = self.pending_raw_settings
+        self.raw_settings = sequence.raw_settings
+        self.cache = self.pending_cache
         sequence.smoothing_window = self.pending_window
         sequence.deflicker_settings = self.pending_deflicker or DeflickerSettings()
         sequence.export_settings = self.pending_export_settings or ExportSettings()
         sequence.video_settings = self.pending_video_settings or VideoSettings()
-        if self.pending_analysis and self.pending_analysis.matches_sources(sequence.frames):
+        if self.pending_analysis and self.pending_analysis.matches_sources(sequence.frames,
+                **_raw_options(sequence.frames, sequence.raw_settings)):
             sequence.analysis = self.pending_analysis
         elif self.pending_analysis:
-            sequence.warnings.append("Saved analysis discarded because source files changed; analyze again")
+            sequence.warnings.append("Saved analysis discarded because source files or RAW settings changed; analyze again")
         sequence.warnings.extend(w for w in self.pending_warnings if w not in sequence.warnings)
         self.pending_analysis = None
         self.set_smoothing(sequence.smoothing_window)
@@ -398,7 +437,7 @@ class MainWindow(QMainWindow):
             self.deflicker.mode.blockSignals(False)
         self.refresh_corrections()
         self.project_path = self.pending_project
-        self.dirty = self.project_path is None
+        self.dirty = self.pending_dirty or self.project_path is None
         self.browser.blockSignals(True)
         self.browser.clear()
         for index, path in enumerate(sequence.frames):
@@ -419,11 +458,12 @@ class MainWindow(QMainWindow):
                               (f"\n… {len(sequence.warnings)} warnings total" if len(sequence.warnings) > 6 else ""))
         self.warnings.setToolTip("\n".join(sequence.warnings))
         self.navigate(self.restore_index)
-        self.dirty = self.project_path is None
+        self.dirty = self.pending_dirty or self.project_path is None
 
     def import_finished(self):
         worker = self.import_worker
         self.import_worker = None
+        self.pending_cache = None
         worker.deleteLater()
         self.progress.hide()
         self.cancel_button.hide()
@@ -435,6 +475,32 @@ class MainWindow(QMainWindow):
         if worker:
             worker.cancel.set()
             self.statusBar().showMessage("Cancelling after the current image…")
+
+    def edit_raw_settings(self):
+        if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
+            return
+        dialog = RawSettingsDialog(self.raw_settings, self)
+        if dialog.exec():
+            self.apply_raw_settings(dialog.settings())
+
+    def apply_raw_settings(self, settings):
+        if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
+            return
+        settings = RawSettings.from_dict(settings.to_dict())
+        if settings == self.raw_settings:
+            return
+        if self.sequence and any(Path(path).suffix.lower() in RAW_EXTENSIONS for path in self.sequence.frames):
+            self.start_import(Path(self.sequence.folder), self.sequence.frames, self.current, self.project_path,
+                analysis=None, smoothing_window=self.sequence.smoothing_window,
+                deflicker_settings=self.sequence.deflicker_settings, export_settings=self.sequence.export_settings,
+                video_settings=self.sequence.video_settings, raw_settings=settings, mark_dirty=True)
+        else:
+            self.raw_settings = settings
+            self.cache = PreviewCache(self.cache.root, raw_settings=settings)
+            if self.sequence:
+                self.sequence.raw_settings = settings
+                self.dirty = True
+            self.statusBar().showMessage("RAW settings will be used for the next RAW import")
 
     def set_smoothing(self, value):
         self.smoothing.blockSignals(True)
@@ -462,7 +528,7 @@ class MainWindow(QMainWindow):
         value = value if value % 2 else min(value + 1, 501)
         self.set_smoothing(value)
         self.analysis_worker = AnalysisWorker(self.sequence.frames, value,
-            self.sequence.analysis if reuse else None)
+            self.sequence.analysis if reuse else None, self.sequence.raw_settings)
         self.analysis_worker.progress.connect(self.analysis_progress)
         self.analysis_worker.result.connect(self.analysis_complete)
         self.analysis_worker.error.connect(self.show_error)
@@ -673,7 +739,7 @@ class MainWindow(QMainWindow):
         if not self.sequence:
             self.pending_preview = None
             return
-        ev, signature = None, None
+        ev, signature, raw_key = None, None, None
         if self.deflicker.corrected():
             ev = self.corrections[self.current] if self.corrections else None
             if ev is None:
@@ -681,16 +747,17 @@ class MainWindow(QMainWindow):
                 self.viewer.message("Correction unavailable. Analyze a readable frame first.")
                 return
             signature = self.sequence.analysis.signatures[self.current]
-        self.pending_preview = (self.preview_token, self.sequence.frames[self.current], ev, signature)
+            raw_key = self.sequence.analysis.raw_settings_key
+        self.pending_preview = (self.preview_token, self.sequence.frames[self.current], ev, signature, raw_key)
         self.viewer.message("Loading corrected preview…" if ev is not None else "Loading original preview…")
         self.start_preview()
 
     def start_preview(self):
         if self.preview_worker or self.pending_preview is None:
             return
-        token, path, ev, signature = self.pending_preview
+        token, path, ev, signature, raw_key = self.pending_preview
         self.pending_preview = None
-        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature)
+        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature, raw_key)
         self.preview_worker.result.connect(self.preview_complete)
         self.preview_worker.finished.connect(self.preview_finished)
         self.preview_worker.start()
@@ -742,7 +809,8 @@ class MainWindow(QMainWindow):
                 sequence, current = load_project(path)
                 self.start_import(Path(sequence.folder), sequence.frames, current, path,
                                   sequence.analysis, sequence.smoothing_window, sequence.warnings,
-                                  sequence.deflicker_settings, sequence.export_settings, sequence.video_settings)
+                                  sequence.deflicker_settings, sequence.export_settings, sequence.video_settings,
+                                  sequence.raw_settings)
             except Exception as error:
                 log.exception("Open failed")
                 self.show_error(str(error))

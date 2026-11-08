@@ -8,6 +8,7 @@ from PIL import Image
 import tifffile
 
 from .luminance_analyzer import EPSILON
+from .raw_decoder import decode_raw, is_raw
 
 
 @dataclass
@@ -183,7 +184,7 @@ def _check_tiff_chromaticity(tag, expected):
     _check_chromaticity(values, expected)
 
 
-def load_source(path):
+def load_source(path, raw_settings=None, cancel=None):
     """Read a full source frame, preserving unsigned precision and orientation.
 
     Untagged RGB/grayscale is assumed sRGB. All embedded ICC profiles and known
@@ -192,6 +193,8 @@ def load_source(path):
     IFD/EXIF data is not copied because it may contain invalid source offsets.
     """
     path = Path(path)
+    if is_raw(path):
+        return DecodedImage(decode_raw(path, raw_settings, cancel))
     if path.suffix.lower() in {".tif", ".tiff"}:
         with tifffile.TiffFile(path) as tif:
             page = tif.pages[0]
@@ -251,9 +254,9 @@ def load_source(path):
         return DecodedImage(np.array(pixels, copy=True, order="C"), exif.tobytes())
 
 
-def load_corrected_preview(path, ev, size=(1600, 1000)):
+def load_corrected_preview(path, ev, size=(1600, 1000), raw_settings=None):
     """Correct at source precision before converting to an 8-bit RGB preview."""
-    decoded = load_source(path)
+    decoded = load_source(path, raw_settings=raw_settings) if is_raw(path) else load_source(path)
     pixels = apply_exposure(decoded.pixels, ev)
     if pixels.dtype.itemsize == 2:
         display = np.empty(pixels.shape, dtype=np.uint8)

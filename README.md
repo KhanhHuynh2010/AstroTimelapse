@@ -4,8 +4,9 @@ Offline Windows 11 image-sequence application built with Python and PySide6.
 Phases 1–4 provide folder import, thumbnails, fit-to-window previews, frame
 navigation, background luminance analysis, an interactive brightness graph,
 adjustable smoothing, linear-light deflicker, corrected previews, JPEG/TIFF sequence
-export, FFmpeg MP4 rendering and JSON project save/load. RAW integration and
-release packaging are planned for the next phase.
+export, FFmpeg MP4 rendering and JSON project save/load. Version 0.5 adds optional
+RAW development and a Windows directory-bundle build process. Camera compatibility
+and packaged execution require separate validation; see DEV_STATUS.md.
 
 ## Run on Windows
 
@@ -151,7 +152,9 @@ Packaging has not been executed or validated. No executable release is claimed.
 - Video encoders depend on the external FFmpeg build and runtime hardware/driver.
   Auto fallback may process the source sequence a second time. Cancellation waits
   for a current source decode, then terminates the encoder and removes temporary output.
-- No RAW integration or packaged executable yet.
+- RAW decoding uses optional rawpy/LibRaw or an explicitly configured RawTherapee
+  CLI with a fixed PP3. Candidate file extensions do not prove camera support.
+- Windows packaging instructions are in [packaging](docs/packaging.md).
 - No playback, free zoom/pan, color-managed soft proofing or folder relocation UI.
 - Synthetic tests do not establish performance for 600 full-resolution camera files.
 

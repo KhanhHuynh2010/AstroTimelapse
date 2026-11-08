@@ -1,10 +1,13 @@
 @echo off
+setlocal
 cd /d "%~dp0.."
-if not exist .venv\Scripts\python.exe (
-    echo Run scripts\setup_windows.bat first.
+if exist .venv\Scripts\python.exe (
+    set "ASTROLAPSE_BUILD_PYTHON=.venv\Scripts\python.exe"
+) else if exist .runtime\python\python.exe (
+    set "ASTROLAPSE_BUILD_PYTHON=.runtime\python\python.exe"
+) else (
+    echo Run scripts\setup_windows.bat first, then install requirements-build.txt.
     exit /b 1
 )
-.venv\Scripts\python.exe -m pip install pyinstaller
-if errorlevel 1 exit /b 1
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --windowed --name AstroLapse main.py
+"%ASTROLAPSE_BUILD_PYTHON%" scripts\build_windows.py %*
 exit /b %errorlevel%

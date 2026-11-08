@@ -11,6 +11,7 @@ from .luminance_analyzer import Analysis, validate_window
 from .deflicker_engine import DeflickerSettings, calculate_corrections
 from astrolapse.export.image_exporter import ExportSettings
 from astrolapse.export.video_encoder import VideoSettings
+from .raw_decoder import RawSettings
 
 
 def save_project(path: Path, sequence: Sequence, current: int):
@@ -20,6 +21,7 @@ def save_project(path: Path, sequence: Sequence, current: int):
     settings = DeflickerSettings.from_dict(sequence.deflicker_settings.to_dict())
     export_settings = ExportSettings.from_dict(sequence.export_settings.to_dict())
     video_settings = VideoSettings.from_dict(sequence.video_settings.to_dict())
+    raw_settings = RawSettings.from_dict(sequence.raw_settings.to_dict())
     data = {"schema_version": 1, "application_version": __version__,
             "folder": os.path.relpath(sequence.folder, path.parent),
             "frames": [os.path.relpath(p, path.parent) for p in sequence.frames],
@@ -29,6 +31,7 @@ def save_project(path: Path, sequence: Sequence, current: int):
             "deflicker_settings": settings.to_dict(),
             "export_settings": export_settings.to_dict(),
             "video_settings": video_settings.to_dict(),
+            "raw_settings": raw_settings.to_dict(),
             "corrections_ev": calculate_corrections(sequence.analysis, settings)
                 if sequence.analysis else None}
     temporary = None
@@ -62,6 +65,7 @@ def load_project(path: Path):
     sequence.deflicker_settings = DeflickerSettings.from_dict(data.get("deflicker_settings", {}))
     sequence.export_settings = ExportSettings.from_dict(data.get("export_settings", {}))
     sequence.video_settings = VideoSettings.from_dict(data.get("video_settings", {}))
+    sequence.raw_settings = RawSettings.from_dict(data.get("raw_settings", {}))
     if data.get("analysis") is not None:
         sequence.analysis = Analysis.from_dict(data["analysis"], len(frames))
         if sequence.analysis.window != sequence.smoothing_window:
@@ -77,9 +81,9 @@ def load_project(path: Path):
             elif (type(actual) not in (int, float) or not math.isfinite(actual) or
                     not math.isclose(actual, computed, rel_tol=1e-10, abs_tol=1e-10)):
                 raise ValueError("Saved exposure corrections do not match analysis/settings")
-        if not sequence.analysis.matches_sources(sequence.frames):
+        if not sequence.analysis.matches_sources(sequence.frames, sequence.raw_settings):
             sequence.analysis = None
-            sequence.warnings.append("Saved analysis discarded because source files changed; analyze again")
+            sequence.warnings.append("Saved analysis discarded because sources or RAW settings changed; analyze again")
     elif data.get("corrections_ev") is not None:
         raise ValueError("Exposure corrections require saved analysis")
     return sequence, current

@@ -19,6 +19,7 @@ from astrolapse.core.deflicker_engine import (
 )
 from astrolapse.core.luminance_analyzer import Analysis, source_signature
 from astrolapse.core.sequence_manager import Cancelled
+from astrolapse.core.raw_decoder import RawSettings, is_raw
 
 log = logging.getLogger(__name__)
 _RESOLUTIONS = {"1080p": (1920, 1080), "4k": (3840, 2160)}
@@ -193,9 +194,10 @@ def _command(executable, output, settings, encoder, frame_count):
     return command
 
 
-def _prepare_frame(source, ev, dimensions, fit):
+def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None):
     """Correct source precision, then quantize/fit a single RGB24 video frame."""
-    decoded = load_source(source)
+    decoded = (load_source(source, raw_settings=raw_settings, cancel=cancel) if is_raw(source)
+               else load_source(source))
     pixels = apply_exposure(decoded.pixels, ev)
     if pixels.dtype.itemsize == 2:
         display = np.empty(pixels.shape, dtype=np.uint8)
@@ -214,7 +216,7 @@ def _prepare_frame(source, ev, dimensions, fit):
 
 
 def _run_attempt(executable, output, settings, encoder, sources, signatures, corrections,
-                 cancel, progress):
+                 cancel, progress, raw_settings=None):
     """Supervise the child while one bounded writer and two readers handle pipes.
 
     Killing the child unblocks a writer in pipe.write. Source decode itself is
@@ -243,7 +245,9 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
                 notice(f"Preparing frame {index + 1}/{len(sources)} via {encoder}")
                 if source_signature(source) != signatures[index]:
                     raise ValueError(f"Source changed before render: {source.name}; analyze again")
-                frame = _prepare_frame(source, corrections[index], settings.dimensions, settings.fit)
+                frame = (_prepare_frame(source, corrections[index], settings.dimensions, settings.fit,
+                                        raw_settings=raw_settings, cancel=cancel) if is_raw(source) else
+                         _prepare_frame(source, corrections[index], settings.dimensions, settings.fit))
                 if source_signature(source) != signatures[index]:
                     raise ValueError(f"Source changed during render: {source.name}; analyze again")
                 activity[0] = time.monotonic()
@@ -360,7 +364,7 @@ def _destination(output_path, sources):
 
 
 def render_video(paths, analysis, deflicker_settings, output_path, video_settings,
-                 cancel: Event, progress=lambda *args: None):
+                 cancel: Event, progress=lambda *args: None, raw_settings=None):
     """Render every source frame, publishing only a complete new MP4.
 
     Auto tries advertised NVENC first and retries CPU from frame 1 on a process
@@ -372,6 +376,7 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
     _check_cancel(cancel)
     settings = VideoSettings.from_dict(video_settings.to_dict())
     correction_settings = DeflickerSettings.from_dict(deflicker_settings.to_dict())
+    raw_settings = raw_settings or RawSettings()
     sources = [Path(path).resolve() for path in paths]
     if not sources:
         raise ValueError("No source frames to render")
@@ -379,7 +384,7 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
     if analysis is None:
         raise ValueError("Analyze the sequence before rendering")
     validated = Analysis.from_dict(analysis.to_dict(), len(sources))
-    if not validated.matches_sources(sources):
+    if not validated.matches_sources(sources, raw_settings):
         raise ValueError("Source files changed; analyze again before rendering")
     corrections = calculate_corrections(validated, correction_settings)
     failed_frames = [i + 1 for i, (frame, ev, signature) in enumerate(
@@ -396,11 +401,12 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
     try:
         for attempt, encoder in enumerate(candidates):
             _check_cancel(cancel)
-            if not validated.matches_sources(sources):
+            if not validated.matches_sources(sources, raw_settings):
                 raise ValueError("Source files changed before rendering; analyze again")
             try:
+                raw_options = {"raw_settings": raw_settings} if any(is_raw(p) for p in sources) else {}
                 _run_attempt(capabilities.ffmpeg_path, temporary, settings, encoder, sources,
-                    validated.signatures, corrections, cancel, progress)
+                    validated.signatures, corrections, cancel, progress, **raw_options)
                 break
             except FFmpegError as error:
                 log.warning("Video attempt failed: %s", error)
@@ -411,7 +417,7 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
                 warnings.append(warning)
                 progress(0, len(sources), "NVENC unavailable; restarting with CPU")
         _check_cancel(cancel)
-        if not validated.matches_sources(sources):
+        if not validated.matches_sources(sources, raw_settings):
             raise ValueError("Source files changed during render; analyze again")
         _check_cancel(cancel)
         if os.path.lexists(destination):

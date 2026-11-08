@@ -1,4 +1,4 @@
-# AstroLapse user guide (Phases 1–4)
+# AstroLapse user guide
 
 1. Start `scripts\run_windows.bat`.
 2. Click **Import Images** and choose a folder of JPEG, PNG or TIFF files.
@@ -11,6 +11,35 @@
 7. Click **Open Project** (`Ctrl+O`) to restore the ordered sequence and frame.
    Existing cached previews are reused; missing images are reported.
 8. **New Project** clears the session. Unsaved projects prompt to save/discard/cancel.
+
+## RAW sequences
+
+Install `requirements-raw.txt` into the application interpreter for rawpy/LibRaw
+decoding. Before importing RAW files, open **RAW Settings** and choose a backend.
+rawpy uses fixed R/G/B/G2 gains; the initial unit gains are not calibrated camera
+white balance. Automatic brightness and automatic white balance are disabled.
+Use gains appropriate to the whole sequence and inspect the result before export.
+
+RawTherapee requires its CLI executable and an explicit PP3 profile. The profile
+must use enabled Custom white balance with fixed Temperature/Green/Equal,
+disabled Exposure Auto and HistogramMatching, disabled Crop/Resize, and built-in
+RTv4_sRGB or RT_sRGB output without custom gamma. No source-sidecar profile or
+automatic backend fallback is used. Real RawTherapee execution remains unverified.
+
+Changing settings for a loaded RAW sequence rescans it in the background and
+discards its analysis; cancelling the rescan retains the previous session.
+Project files retain RAW settings. PP3 contents participate in cache and analysis
+fingerprints; changing that file requires analysis again. Preserve the profile
+and converter installation when moving a project to another computer.
+
+RAW development returns oriented sRGB uint16 RGB for the shared processing
+pipeline. Exported TIFF does not preserve RAW sensor data or RAW metadata.
+An extension being recognized does not establish support for a camera model;
+unsupported files remain in sequence order with explicit errors. No Sony ARW
+camera compatibility has been validated by the synthetic DNG tests.
+
+For an executable bundle, follow [Windows packaging](packaging.md) and keep the
+entire generated folder together. FFmpeg remains an external dependency.
 
 ## Brightness analysis
 

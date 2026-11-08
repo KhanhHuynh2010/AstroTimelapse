@@ -1,0 +1,2 @@
+# Optional RAW decoding. Camera/format support depends on the installed LibRaw.
+rawpy>=0.28,<0.29

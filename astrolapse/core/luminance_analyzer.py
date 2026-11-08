@@ -9,6 +9,7 @@ from PIL import Image
 import tifffile
 
 from .sequence_manager import Cancelled
+from .raw_decoder import RawSettings, decode_raw, is_raw
 
 EPSILON = 1e-10
 log = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def _sample(data, max_side):
     return data[ys[:, None], xs]
 
 
-def load_luminance(path: Path, max_side=512):
+def load_luminance(path: Path, max_side=512, raw_settings=None, cancel=None):
     """Sample RGB/grayscale 8/16-bit sources, assuming an sRGB transfer function.
 
     Embedded profiles are not transformed. Transparency and other TIFF color
@@ -46,7 +47,9 @@ def load_luminance(path: Path, max_side=512):
     """
     if type(max_side) is not int or max_side < 1:
         raise ValueError("max_side must be a positive integer")
-    if path.suffix.lower() in {".tif", ".tiff"}:
+    if is_raw(path):
+        data = _sample(decode_raw(path, raw_settings, cancel), max_side).astype(np.float64) / 65535
+    elif path.suffix.lower() in {".tif", ".tiff"}:
         with tifffile.TiffFile(path) as tif:
             page = tif.pages[0]
             if page.photometric not in {0, 1, 2} or page.extrasamples:
@@ -159,13 +162,17 @@ class Analysis:
     target: list[float | None]
     signatures: list
     window: int = 21
+    raw_settings_key: str | None = None
 
-    def matches_sources(self, paths):
-        return len(paths) == len(self.frames) and self.signatures == [source_signature(p) for p in paths]
+    def matches_sources(self, paths, raw_settings=None):
+        key = (raw_settings or RawSettings()).cache_key() if any(is_raw(p) for p in paths) else None
+        return (len(paths) == len(self.frames) and self.raw_settings_key == key and
+                self.signatures == [source_signature(p) for p in paths])
 
     def to_dict(self):
         return {"version": 1, "frames": [asdict(frame) for frame in self.frames],
-                "target": self.target, "signatures": self.signatures, "window": self.window}
+                "target": self.target, "signatures": self.signatures, "window": self.window,
+                "raw_settings_key": self.raw_settings_key}
 
     @classmethod
     def from_dict(cls, data, count):
@@ -173,6 +180,10 @@ class Analysis:
             if data["version"] != 1:
                 raise ValueError("Unsupported analysis version")
             validate_window(data["window"])
+            raw_key = data.get("raw_settings_key")
+            if raw_key is not None and (not isinstance(raw_key, str) or len(raw_key) != 64 or
+                                       any(c not in "0123456789abcdef" for c in raw_key)):
+                raise ValueError("Invalid RAW analysis fingerprint")
             frames = [FrameStatistics(**frame) for frame in data["frames"]]
             target, signatures = data["target"], data["signatures"]
             if not isinstance(target, list) or not isinstance(signatures, list):
@@ -193,13 +204,15 @@ class Analysis:
                 if signature is not None and (not isinstance(signature, list) or len(signature) != 2 or
                     any(type(v) is not int or v < 0 for v in signature)):
                     raise ValueError("Invalid source signature")
-            return cls(frames, target, signatures, data["window"])
+            return cls(frames, target, signatures, data["window"], raw_key)
         except (KeyError, TypeError, OverflowError) as error:
             raise ValueError("Invalid saved analysis") from error
 
 
-def analyze_sequence(paths, cancel: Event, progress=lambda *args: None, window=21):
+def analyze_sequence(paths, cancel: Event, progress=lambda *args: None, window=21, raw_settings=None):
     validate_window(window)
+    settings = raw_settings or RawSettings()
+    raw_key = settings.cache_key() if any(is_raw(path) for path in paths) else None
     frames, signatures = [], []
     for index, source in enumerate(paths):
         if cancel.is_set():
@@ -208,10 +221,14 @@ def analyze_sequence(paths, cancel: Event, progress=lambda *args: None, window=2
         signature = source_signature(path)
         signatures.append(signature)
         try:
-            frame = measure_luminance(load_luminance(path))
+            luminance = (load_luminance(path, raw_settings=settings, cancel=cancel) if is_raw(path)
+                         else load_luminance(path))
+            frame = measure_luminance(luminance)
             if signature != source_signature(path):
                 raise ValueError("Source changed during analysis; analyze again")
             frames.append(frame)
+        except Cancelled:
+            raise
         except Exception as error:
             log.warning("Cannot analyze %s", path, exc_info=True)
             frames.append(FrameStatistics(error=str(error)))
@@ -221,4 +238,6 @@ def analyze_sequence(paths, cancel: Event, progress=lambda *args: None, window=2
     target = smooth_brightness([frame.brightness for frame in frames], window)
     if cancel.is_set():
         raise Cancelled()
-    return Analysis(frames, target, signatures, window)
+    if raw_key is not None and raw_key != settings.cache_key():
+        raise ValueError("RAW processing profile changed during analysis; analyze again")
+    return Analysis(frames, target, signatures, window, raw_key)

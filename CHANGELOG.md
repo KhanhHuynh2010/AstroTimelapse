@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 — 2026-11-08
+
+- Add optional rawpy/LibRaw and explicit RawTherapee CLI RAW development with
+  fixed sequence settings, unsigned 16-bit sRGB output and clear decode errors.
+- Add RAW settings UI, background rescan, project persistence and processing
+  fingerprints shared by previews, analysis, corrected export and video.
+- Reject RAW cache publication when source/profile changes during processing;
+  record RAW settings and analysis fingerprint in image-export manifests.
+- Add synthetic DNG, mocked converter and background GUI regression coverage.
+- Add a Windows PyInstaller directory-bundle build script and packaging guide.
+- Allow side-by-side bundles under a validated `dist` subdirectory.
+- Exclude optional rawpy/LibRaw from default JPEG-workflow bundles; RAW packaging
+  requires an explicit `--with-raw` flag.
+- Camera RAW compatibility, real RawTherapee and clean-machine validation remain
+  outstanding; build completion alone does not prove executable startup.
+
 ## 0.4.0 — 2026-11-06
 
 - Add external FFmpeg detection and asynchronous advertised-encoder discovery.

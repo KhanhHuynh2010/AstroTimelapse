@@ -18,6 +18,7 @@ from astrolapse.core.deflicker_engine import (
 )
 from astrolapse.core.luminance_analyzer import Analysis, source_signature
 from astrolapse.core.sequence_manager import Cancelled
+from astrolapse.core.raw_decoder import RawSettings, is_raw
 
 log = logging.getLogger(__name__)
 
@@ -138,7 +139,7 @@ def _write_image(path, pixels, decoded, settings):
 
 
 def export_sequence(paths, analysis, deflicker_settings, output_folder, export_settings,
-                    cancel: Event, progress=lambda *args: None):
+                    cancel: Event, progress=lambda *args: None, raw_settings=None):
     """Export every frame or publish nothing, into a previously nonexistent folder.
 
     On Windows, the final directory rename also refuses a destination created by
@@ -153,10 +154,11 @@ def export_sequence(paths, analysis, deflicker_settings, output_folder, export_s
     destination = _output_path(output_folder, sources)
     settings = ExportSettings.from_dict(export_settings.to_dict())
     correction_settings = DeflickerSettings.from_dict(deflicker_settings.to_dict())
+    raw_settings = raw_settings or RawSettings()
     if analysis is None:
         raise ValueError("Analyze the sequence before exporting")
     validated = Analysis.from_dict(analysis.to_dict(), len(sources))
-    if not validated.matches_sources(sources):
+    if not validated.matches_sources(sources, raw_settings):
         raise ValueError("Source files changed; analyze the sequence again before exporting")
     corrections = calculate_corrections(validated, correction_settings)
     failed = [index + 1 for index, frame in enumerate(validated.frames)
@@ -174,7 +176,8 @@ def export_sequence(paths, analysis, deflicker_settings, output_folder, export_s
             signature = validated.signatures[index]
             if source_signature(source) != signature:
                 raise ValueError(f"Source changed before export: {source.name}; analyze again")
-            decoded = load_source(source)
+            decoded = (load_source(source, raw_settings=raw_settings, cancel=cancel) if is_raw(source)
+                       else load_source(source))
             _check_cancel(cancel)
             corrected = apply_exposure(decoded.pixels, ev)
             name = f"frame{index + 1:06d}{extension}"
@@ -193,10 +196,13 @@ def export_sequence(paths, analysis, deflicker_settings, output_folder, export_s
                     "color_assumption": "Untagged source pixels are assumed sRGB",
                     "metadata_policy": "JPEG retains normalized EXIF; TIFF retains safe text tags only",
                     "frames": records}
+        if any(is_raw(source) for source in sources):
+            manifest["raw_settings"] = raw_settings.to_dict()
+            manifest["raw_settings_key"] = validated.raw_settings_key
         (staging / manifest_name).write_text(json.dumps(manifest, indent=2, ensure_ascii=False,
                                                        allow_nan=False), encoding="utf-8")
         _check_cancel(cancel)
-        if not validated.matches_sources(sources):
+        if not validated.matches_sources(sources, raw_settings):
             raise ValueError("Source files changed during export; analyze the sequence again")
         _check_cancel(cancel)
         if os.path.lexists(destination):

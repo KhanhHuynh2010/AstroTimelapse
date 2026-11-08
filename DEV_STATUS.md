@@ -1,6 +1,79 @@
 # AstroLapse development status
 
-Updated: 2026-11-06 (Asia/Saigon)
+Updated: 2026-11-08 (Asia/Saigon)
+
+## Phase 5 — implemented, release validation partial
+
+### Current delivery preference: JPEG workflow (2026-11-08)
+
+The requested deliverable uses JPEG input and does not require RAW decoding.
+Default packaging now explicitly excludes rawpy/LibRaw even when installed in
+the build interpreter. Optional RAW source support remains available for future
+use; packaging it requires `--with-raw`. The JPEG build is separate from the
+earlier RAW-enabled bundle at `dist/release-0.5.0-jpeg/AstroLapse`.
+
+JPEG/TIFF processing and FFmpeg regression checks after this packaging change:
+**91 passed in 20.17 seconds**. PyInstaller completed with exit code 0 in about
+47 seconds; `.runtime/build-0.5.0-jpeg.log` records the build. Verified version
+0.5.0 metadata (`rawpy_included=false`, `libraw_version=null`) and absence of
+rawpy/LibRaw files in the bundle. Compile and diff checks passed.
+
+JPEG executable startup is still blocked before application entry by Windows
+Application Control, WinError 4551. Launch report:
+`.runtime/bundle-launch-release-0.5.0-jpeg.json`. Omitting RAW does not resolve
+the machine's application policy. No packaged GUI success is claimed.
+
+Application version 0.5.0 adds optional rawpy/LibRaw decoding, explicit
+RawTherapee CLI/PP3 conversion, fixed RAW settings UI, background rescans and
+backward-compatible project persistence. Oriented uint16 sRGB pixels enter the
+shared analysis/correction/export pipeline. PP3 content fingerprints invalidate
+analysis/cache; source/profile changes during preview prevent stale cache writes.
+Image-export manifests include RAW settings and the analysis fingerprint.
+
+Review on 2026-11-08 fixed RAW preview cache publication across profile changes,
+forwarded cancellation through thumbnail cache generation and removed a packaging
+guide claim about a nonexistent command-line self-test. Added a regression for
+the cache race and RAW export manifest assertions. Updated README, user guide,
+architecture, changelog and application/package versions.
+
+Verification on 2026-11-08:
+
+- `.runtime\python\python.exe -m pytest -q`: **163 passed in 28.53 seconds**.
+  No tests skipped. Includes real rawpy synthetic DNG and FFmpeg integrations;
+  converter mocks do not establish real RawTherapee compatibility.
+- `.runtime\python\python.exe -m compileall -q astrolapse main.py scripts/build_windows.py`:
+  passed.
+- RAW DNG integration tests rerun after adding manifest assertions: **2 passed
+  in 0.36 seconds**.
+- `git diff --check`: passed (only Git CRLF conversion notices).
+- Windows PyInstaller build: completed; version 0.5.0 bundle is at
+  `dist/release-0.5.0/AstroLapse`, including rawpy 0.28.0 / LibRaw 0.22.2.
+  Log: `.runtime/build-0.5.0-side-by-side.log`. FFmpeg is not bundled.
+- Packaged process launch: **blocked before startup**, `WinError 4551: An
+  Application Control policy has blocked this file`. Report:
+  `.runtime/bundle-launch-0.5.0.json`. No packaged GUI success is claimed.
+
+The initial replacement build failed with WinError 5 while deleting the old
+`dist/AstroLapse/_internal/imagecodecs/licenses/LICENSE-heif`. That older folder
+may be incomplete and must not be used as this release. Added `--dist-subdir`
+for side-by-side bundles; the successful bundle was built in a new directory.
+PowerShell stderr redirection surfaced a NativeCommandError despite PyInstaller's
+successful COLLECT and build-complete messages; the new executable, versioned
+build-info and complete directory bundle were checked separately.
+Optional imagecodecs vendor DLL warnings do not establish support for those
+additional formats. Windows policy approval/signing under the machine's normal
+administrative process remains necessary to test the blocked executable.
+
+Remaining Phase 5 acceptance work: real Sony ARW/camera samples, real RawTherapee
+CLI, successful NVENC hardware encoding, native interactive GUI/file dialogs,
+600 full-resolution camera frames with peak-RAM/timing measurements, and a clean
+Windows machine. Synthetic DNG success is not a camera compatibility statement.
+Unit rawpy WB gains are not calibrated white balance. RAW metadata retention is
+not implemented. No installer/signing is provided; FFmpeg remains external.
+
+Historical sections below describe their respective milestone, not current RAW
+or packaging availability. Suggested milestone commit after review:
+`Add RAW pipeline and Windows bundle with regression validation`.
 
 ## Phase 4 — implemented and automated checks passing
 

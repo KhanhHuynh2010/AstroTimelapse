@@ -5,8 +5,21 @@ import numpy as np
 from PIL import Image, ImageOps
 import tifffile
 
+from .raw_decoder import decode_raw, is_raw
 
-def load_preview(path: Path, size=(1600, 1000)) -> Image.Image:
+
+def load_preview(path: Path, size=(1600, 1000), raw_settings=None, cancel=None) -> Image.Image:
+    if is_raw(path):
+        data = decode_raw(path, raw_settings, cancel)
+        display = np.empty(data.shape, dtype=np.uint8)
+        rows = max(1, 1_048_576 // int(np.prod(data.shape[1:])))
+        for start in range(0, len(data), rows):
+            display[start:start + rows] = ((data[start:start + rows].astype(np.uint32) + 128) // 257).astype(np.uint8)
+        image = Image.fromarray(display)
+        source_size = image.size
+        image.thumbnail(size)
+        image.info["source_size"] = source_size
+        return image.convert("RGB")
     if path.suffix.lower() in {".tif", ".tiff"}:
         with tifffile.TiffFile(path) as tif:
             page = tif.pages[0]
@@ -31,7 +44,10 @@ def load_preview(path: Path, size=(1600, 1000)) -> Image.Image:
         return image.convert("RGB")
 
 
-def dimensions(path: Path) -> tuple[int, int]:
+def dimensions(path: Path, raw_settings=None, cancel=None) -> tuple[int, int]:
+    if is_raw(path):
+        data = decode_raw(path, raw_settings, cancel)
+        return data.shape[1], data.shape[0]
     with Image.open(path) as image:
         width, height = image.size
         return (height, width) if image.getexif().get(274) in {5, 6, 7, 8} else (width, height)

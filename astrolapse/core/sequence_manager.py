@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from PIL import Image
 
 from .image_loader import dimensions, load_preview
+from .raw_decoder import RAW_EXTENSIONS, RawSettings, is_raw
 
 if TYPE_CHECKING:
     from .luminance_analyzer import Analysis
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     from astrolapse.export.image_exporter import ExportSettings
     from astrolapse.export.video_encoder import VideoSettings
 
-EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"} | RAW_EXTENSIONS
 
 
 class Cancelled(Exception):
@@ -52,6 +53,7 @@ class Sequence:
     deflicker_settings: "DeflickerSettings" = field(default_factory=_default_deflicker_settings)
     export_settings: "ExportSettings" = field(default_factory=_default_export_settings)
     video_settings: "VideoSettings" = field(default_factory=_default_video_settings)
+    raw_settings: RawSettings = field(default_factory=RawSettings)
 
 
 def natural_key(path):
@@ -60,28 +62,39 @@ def natural_key(path):
 
 
 class PreviewCache:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, raw_settings=None):
         self.root = root
+        self.raw_settings = raw_settings or RawSettings()
+        self.source_sizes = {}
         root.mkdir(parents=True, exist_ok=True)
 
     def path(self, source: Path, thumbnail=False):
         stat = source.stat()
         key = f"v1:{source.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{thumbnail}"
+        if is_raw(source):
+            key += ":raw:" + self.raw_settings.cache_key()
         return self.root / (hashlib.sha256(key.encode()).hexdigest() + ".jpg")
 
-    def get(self, source: Path, thumbnail=False):
+    def get(self, source: Path, thumbnail=False, cancel=None):
         destination = self.path(source, thumbnail)
         if not destination.exists():
             if thumbnail:
-                with Image.open(self.get(source)) as preview:
+                with Image.open(self.get(source, cancel=cancel)) as preview:
                     image = preview.copy()
                     image.thumbnail((128, 80))
             else:
-                image = load_preview(source)
+                image = (load_preview(source, raw_settings=self.raw_settings, cancel=cancel) if is_raw(source)
+                         else load_preview(source))
+                if is_raw(source):
+                    self.source_sizes[str(destination)] = image.info["source_size"]
+            if is_raw(source) and self.path(source, thumbnail) != destination:
+                raise ValueError("RAW source or processing profile changed during preview; import again")
             with tempfile.NamedTemporaryFile(dir=self.root, suffix=".tmp", delete=False) as stream:
                 temporary = Path(stream.name)
             try:
                 image.save(temporary, format="JPEG", quality=88)
+                if is_raw(source) and self.path(source, thumbnail) != destination:
+                    raise ValueError("RAW source or processing profile changed during preview; import again")
                 temporary.replace(destination)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -89,13 +102,17 @@ class PreviewCache:
 
 
 def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args: None,
-         ordered=None) -> Sequence:
+         ordered=None, raw_settings=None) -> Sequence:
+    settings = raw_settings or cache.raw_settings
+    if settings != cache.raw_settings:
+        raise ValueError("RAW settings must match the preview cache settings")
     paths = ([Path(p) for p in ordered] if ordered is not None else
              sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXTENSIONS),
                     key=lambda p: (natural_key(p), p.name)))
     if not paths:
-        raise ValueError("No supported JPEG, PNG or TIFF images found")
+        raise ValueError("No supported JPEG, PNG, TIFF or candidate RAW images found")
     result = Sequence(str(folder.resolve()))
+    result.raw_settings = settings
     seen = set()
     numbers = {}
     for index, path in enumerate(paths):
@@ -108,8 +125,14 @@ def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args
         # Keep unreadable/missing entries, preserving the exact frame order.
         result.frames.append(str(path.resolve()))
         try:
-            size = dimensions(path)
-            cache.get(path)
+            if is_raw(path):
+                preview_path = cache.get(path, cancel=cancel)
+                size = cache.source_sizes.get(str(preview_path))
+                if size is None:
+                    size = dimensions(path, settings, cancel)
+            else:
+                size = dimensions(path)
+                cache.get(path)
             if cancel.is_set():
                 raise Cancelled()
             thumb = cache.get(path, True)

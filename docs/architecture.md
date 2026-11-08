@@ -1,4 +1,20 @@
-# AstroLapse architecture (Phases 1–4)
+# AstroLapse architecture
+
+Phase 5 adds `core/raw_decoder.py` and `gui/raw_dialog.py`. Optional rawpy/LibRaw
+or an explicit RawTherapee CLI/PP3 backend produces oriented uint16 sRGB RGB.
+RAW settings are immutable snapshots passed through import, preview, analysis,
+image export and video workers. Project schema version 1 gains optional
+`raw_settings`, defaulting for existing projects. Analysis and preview cache keys
+include processing settings and PP3 content hashes; export validates the analysis
+fingerprint before publication and records RAW settings in its manifest.
+Profile/source changes during preview prevent publication under the old cache key.
+Converter execution uses a private temporary directory, fixed profile snapshot,
+argument-list subprocess, timeout and cooperative process termination.
+rawpy decoding itself cannot be interrupted mid-call. Decoder/profile validation
+does not establish compatibility with particular cameras or converter versions.
+Windows packaging uses `scripts/build_windows.py` and optional PyInstaller,
+excluding rawpy/LibRaw by default for JPEG workflows. Including rawpy requires
+the explicit `--with-raw` option and an installed decoder; FFmpeg is not bundled.
 
 - `core/image_loader.py`: source decoding and EXIF orientation; display-only
   unsigned TIFF conversion with tifffile/NumPy and JPEG/PNG with Pillow.
