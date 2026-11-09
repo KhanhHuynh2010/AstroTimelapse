@@ -29,7 +29,7 @@ def test_video_settings_roundtrip_and_legacy_defaults(tmp_path):
     assert restored.video_settings is not other.video_settings
 
 
-@pytest.mark.parametrize("settings", [None, [], {"fps": 23}, {"fps": True},
+@pytest.mark.parametrize("settings", [None, [], {"fps": 0}, {"fps": 121}, {"fps": 23.976}, {"fps": True},
     {"resolution": "8k"}, {"codec": "prores"}, {"hardware": "cuda"},
     {"quality": float("nan")}, {"fit": "stretch"}, {"ffmpeg_path": 12}])
 def test_invalid_saved_video_settings(tmp_path, settings):

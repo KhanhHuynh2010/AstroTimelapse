@@ -42,7 +42,7 @@ def make_window(app, tmp_path):
     assert not window.render_action.isEnabled()
     window.start_import(source)
     wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
-    assert not window.render_action.isEnabled()
+    assert window.render_action.isEnabled()  # Analyzes first when clicked.
     window.start_analysis()
     wait_until(app, lambda: window.analysis_worker is None and window.preview_worker is None)
     assert window.render_action.isEnabled()

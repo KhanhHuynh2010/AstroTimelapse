@@ -60,7 +60,7 @@ def test_profile_content_changes_cache_key_without_changing_settings(tmp_path):
     assert settings.cache_key() == initial
     path.write_bytes(PROFILE.replace(b"5500", b"6000"))
     assert settings.cache_key() != initial
-    assert decoder.RawSettings(white_balance=(2, 1, 1.5, 1)).cache_key() != decoder.RawSettings().cache_key()
+    assert decoder.RawSettings(white_balance=(2, 1, 1.5, 1), white_balance_source="custom").cache_key() != decoder.RawSettings().cache_key()
 
 
 def test_preview_does_not_cache_pixels_when_profile_changes_during_decode(tmp_path, monkeypatch):
@@ -107,7 +107,7 @@ def test_rawpy_explicit_processing_preserves_source_and_cancels(tmp_path, monkey
 
     fake = SimpleNamespace(imread=lambda path: Raw(), ColorSpace=SimpleNamespace(sRGB="srgb"))
     monkeypatch.setattr(decoder.importlib, "import_module", lambda name: fake)
-    settings = decoder.RawSettings(white_balance=(2, 1, 1.5, 1))
+    settings = decoder.RawSettings(white_balance=(2, 1, 1.5, 1), white_balance_source="custom")
     actual = decoder.decode_raw(source, settings)
     np.testing.assert_array_equal(actual, pixels)
     parameters = calls[0]

@@ -10,7 +10,9 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
     QFileDialog, QMessageBox, QWidget)
 
 from astrolapse.core.sequence_manager import Cancelled
-from astrolapse.export.video_encoder import VideoSettings, detect_capabilities
+from astrolapse.export.video_encoder import (
+    AUDIO_EXTENSIONS, AUDIO_FADE_SECONDS, MAX_FPS, MIN_FPS, VideoSettings, detect_capabilities,
+)
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +46,7 @@ class VideoRenderDialog(QDialog):
         self.detection_worker = None
         layout = QVBoxLayout(self)
         note = QLabel("Render every analyzed frame into a new MP4. Existing files are never overwritten. "
-                      "Auto can retry on CPU if NVIDIA encoding fails.")
+                      "Auto tries NVIDIA, then AMD, then CPU.")
         note.setWordWrap(True)
         layout.addWidget(note)
         self.form_widget = QWidget()
@@ -61,10 +63,11 @@ class VideoRenderDialog(QDialog):
         self.resolution.addItem("4K UHD — 3840 × 2160", "4k")
         self.resolution.setCurrentIndex(self.resolution.findData(settings.resolution))
         form.addRow("Resolution", self.resolution)
-        self.fps = QComboBox()
-        for value in (24, 25, 30, 60):
-            self.fps.addItem(f"{value} FPS", value)
-        self.fps.setCurrentIndex(self.fps.findData(settings.fps))
+        self.fps = QSpinBox()
+        self.fps.setRange(MIN_FPS, MAX_FPS)
+        self.fps.setSuffix(" FPS")
+        self.fps.setValue(settings.fps)
+        self.fps.setToolTip("Common rates: 24, 25, 30, 60. Lower values make the timelapse slower.")
         form.addRow("Frame rate", self.fps)
         self.codec = QComboBox()
         self.codec.addItem("H.264", "h264")
@@ -72,7 +75,8 @@ class VideoRenderDialog(QDialog):
         self.codec.setCurrentIndex(self.codec.findData(settings.codec))
         form.addRow("Codec", self.codec)
         self.hardware = QComboBox()
-        for title, value in (("Auto", "auto"), ("NVIDIA NVENC", "nvenc"), ("CPU", "cpu")):
+        for title, value in (("Auto (GPU if it works, else CPU)", "auto"), ("NVIDIA NVENC", "nvenc"),
+                             ("AMD AMF (Radeon)", "amf"), ("CPU", "cpu")):
             self.hardware.addItem(title, value)
         self.hardware.setCurrentIndex(self.hardware.findData(settings.hardware))
         form.addRow("Encoder", self.hardware)
@@ -93,16 +97,29 @@ class VideoRenderDialog(QDialog):
         ffmpeg_browse.clicked.connect(self.choose_ffmpeg)
         executable.addWidget(ffmpeg_browse)
         form.addRow("FFmpeg executable", executable)
+        music = QHBoxLayout()
+        self.audio_path = QLineEdit(settings.audio_path)
+        self.audio_path.setPlaceholderText("Blank: silent video")
+        music.addWidget(self.audio_path)
+        music_browse = QPushButton("Browse…")
+        music_browse.clicked.connect(self.choose_music)
+        music.addWidget(music_browse)
+        music_clear = QPushButton("Clear")
+        music_clear.clicked.connect(self.audio_path.clear)
+        music.addWidget(music_clear)
+        form.addRow("Music", music)
         layout.addWidget(self.form_widget)
         self.detect_button = QPushButton("Detect Encoders")
         self.detect_button.clicked.connect(self.detect_encoders)
         layout.addWidget(self.detect_button)
-        self.capabilities = QLabel("Detection lists encoders advertised by FFmpeg; NVENC still requires a usable GPU/driver.")
+        self.capabilities = QLabel("Detection lists encoders advertised by FFmpeg; NVENC/AMF still require that GPU and its driver.")
         self.capabilities.setWordWrap(True)
         self.capabilities.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.capabilities)
-        quality_note = QLabel("Quality uses CPU CRF or NVENC CQ; values are approximate across encoders. "
-                              "Video output is 8-bit with 4:2:0 chroma subsampling.")
+        quality_note = QLabel("Quality uses CPU CRF, NVENC CQ or AMF QP; values are approximate across encoders. "
+                              "Video output is 8-bit with 4:2:0 chroma subsampling. "
+                              f"Music is encoded as AAC, cut to the video length with a {AUDIO_FADE_SECONDS:g} s "
+                              "fade-out; shorter music ends in silence.")
         quality_note.setWordWrap(True)
         layout.addWidget(quality_note)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -116,6 +133,13 @@ class VideoRenderDialog(QDialog):
                                                  "MP4 video (*.mp4)")
         if filename:
             self.output.setText(str(Path(filename).with_suffix(".mp4")))
+
+    def choose_music(self):
+        pattern = " ".join("*" + extension for extension in sorted(AUDIO_EXTENSIONS))
+        filename, _ = QFileDialog.getOpenFileName(self, "Choose music", self.audio_path.text(),
+                                                 f"Audio ({pattern})")
+        if filename:
+            self.audio_path.setText(filename)
 
     def choose_ffmpeg(self):
         filename, _ = QFileDialog.getOpenFileName(self, "Choose FFmpeg executable", self.ffmpeg_path.text(),
@@ -139,11 +163,11 @@ class VideoRenderDialog(QDialog):
         self.detection_worker.start()
 
     def detection_complete(self, capabilities):
-        supported = ("libx264", "libx265", "h264_nvenc", "hevc_nvenc")
+        supported = ("libx264", "libx265", "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf")
         advertised = set(capabilities.encoders)
         names = ", ".join(name for name in supported if name in advertised) or "None"
         self.capabilities.setText(f"{capabilities.ffmpeg_path}\nAvailable supported encoders (advertised): {names}\n"
-                                  "Advertised NVENC does not guarantee that GPU encoding can run.")
+                                  "An advertised GPU encoder does not guarantee that this machine has that GPU.")
 
     def detection_error(self, message):
         self.capabilities.setText(f"Detection failed: {message}")
@@ -159,9 +183,10 @@ class VideoRenderDialog(QDialog):
         self.detect_button.setText("Detect Encoders")
 
     def settings(self):
-        return VideoSettings(resolution=self.resolution.currentData(), fps=self.fps.currentData(),
+        return VideoSettings(resolution=self.resolution.currentData(), fps=self.fps.value(),
             codec=self.codec.currentData(), hardware=self.hardware.currentData(),
-            quality=self.quality.value(), fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip())
+            quality=self.quality.value(), fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip(),
+            audio_path=self.audio_path.text().strip())
 
     def destination(self):
         return Path(self.output.text().strip())
@@ -173,6 +198,14 @@ class VideoRenderDialog(QDialog):
         if (not self.output.text().strip() or path.suffix.lower() != ".mp4" or
                 os.path.lexists(path) or not path.parent.is_dir()):
             QMessageBox.warning(self, "Invalid destination", "Choose a new .mp4 file inside an existing folder.")
+            return
+        try:
+            settings = self.settings()
+        except ValueError as error:
+            QMessageBox.warning(self, "Invalid video settings", str(error))
+            return
+        if settings.audio_path and not Path(settings.audio_path).is_file():
+            QMessageBox.warning(self, "Music not found", "Choose an existing music file or clear it.")
             return
         super().accept()
 

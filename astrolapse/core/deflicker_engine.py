@@ -7,7 +7,8 @@ import numpy as np
 from PIL import Image
 import tifffile
 
-from .luminance_analyzer import EPSILON
+from .color_profile import check_pillow_image, check_tiff_page
+from .luminance_analyzer import BLACK_FLOOR, EPSILON
 from .raw_decoder import decode_raw, is_raw
 
 
@@ -42,7 +43,7 @@ class DeflickerSettings:
 def calculate_corrections(analysis, settings: DeflickerSettings):
     """Limit raw target/measured EV first, then scale by deflicker strength.
 
-    Failed frames retain None. Black frames at the numerical analysis floor have
+    Failed frames retain None. Black frames at the analysis black floor have
     zero correction: no detail can be inferred from an absent signal.
     """
     settings.__post_init__()
@@ -57,7 +58,7 @@ def calculate_corrections(analysis, settings: DeflickerSettings):
         if any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
                for v in (original, target)):
             raise ValueError("Luminance must be finite and within [0, 1]")
-        if not settings.enabled or settings.strength == 0 or original <= EPSILON:
+        if not settings.enabled or settings.strength == 0 or original <= BLACK_FLOOR:
             corrections.append(0.0)
             continue
         raw = math.log2(max(target, EPSILON)) - math.log2(max(original, EPSILON))
@@ -94,14 +95,22 @@ def _validate_pixels(pixels):
 def apply_exposure(pixels, ev):
     """Decode sRGB, multiply linear RGB uniformly, encode, clip and quantize.
 
-    Row strips bound floating-point intermediates to about 1 million samples.
-    Output allocation and one decoded frame remain full resolution. A zero EV
-    correction returns an exact independent copy of the source integer pixels.
+    The mapping depends only on each sample's code value, so it is evaluated
+    once per possible value (256 or 65536) by the reference formula and applied
+    as a lookup table: bit-identical to per-pixel evaluation, roughly 10x faster
+    on camera frames. A zero EV correction returns an exact independent copy.
     """
     _validate_pixels(pixels)
     _validate_ev(ev)
     if ev == 0:
         return pixels.copy()
+    lut = _exposure_reference(np.arange(np.iinfo(pixels.dtype).max + 1, dtype=pixels.dtype)
+                              .reshape(1, -1), ev)[0]
+    return lut[pixels]
+
+
+def _exposure_reference(pixels, ev):
+    """Per-pixel reference formula; row strips bound float intermediates (~1M samples)."""
     maximum = np.iinfo(pixels.dtype).max
     output = np.empty_like(pixels)
     samples_per_row = int(np.prod(pixels.shape[1:]))
@@ -118,6 +127,16 @@ def apply_exposure(pixels, ev):
                            1.055 * linear ** (1 / 2.4) - 0.055)
         output[start:start + rows] = np.rint(np.clip(encoded, 0, 1) * maximum).astype(pixels.dtype)
     return output
+
+
+def exposure_lut_8bit(ev):
+    """256-entry table equal to apply_exposure on every 8-bit code value.
+
+    Used for real-time playback of 8-bit cached previews; export and video
+    still correct the full-precision source.
+    """
+    _validate_ev(ev)
+    return _exposure_reference(np.arange(256, dtype=np.uint8).reshape(1, 256), ev)[0]
 
 
 @dataclass
@@ -147,48 +166,12 @@ def _orient(pixels, orientation):
     return pixels
 
 
-def _check_color_metadata(icc_profile=None, exif=None, info=None):
-    if icc_profile:
-        raise ValueError("Embedded ICC profiles are not supported for correction. "
-                         "Convert to sRGB and remove embedded ICC profile before correction")
-    if exif is not None:
-        colorspace = exif.get(40961)
-        if 34665 in exif:
-            colorspace = exif.get_ifd(34665).get(40961, colorspace)
-        if colorspace is not None and colorspace != 1:
-            raise ValueError("EXIF declares a non-sRGB or uncalibrated color space; convert to sRGB before correction")
-    if info and "gamma" in info:
-        if not math.isclose(info["gamma"], 0.45455, abs_tol=0.001):
-            raise ValueError("PNG declares a non-sRGB transfer function; convert to sRGB before correction")
-    if info and "chromaticity" in info:
-        _check_chromaticity(info["chromaticity"], (0.3127, 0.329, 0.64, 0.33, 0.30, 0.60, 0.15, 0.06))
-
-
-def _check_chromaticity(values, expected):
-    try:
-        values = np.asarray(values, dtype=float)
-        valid = values.shape == (len(expected),) and np.allclose(values, expected, atol=0.0001, rtol=0)
-    except (TypeError, ValueError):
-        valid = False
-    if not valid:
-        raise ValueError("Image declares non-sRGB or unsupported chromaticity; convert to sRGB before correction")
-
-
-def _check_tiff_chromaticity(tag, expected):
-    values = np.asarray(tag.value, dtype=float)
-    if values.shape == (len(expected) * 2,):
-        denominators = values[1::2]
-        if np.any(denominators == 0):
-            raise ValueError("Invalid TIFF chromaticity rational value")
-        values = values[::2] / denominators
-    _check_chromaticity(values, expected)
-
-
 def load_source(path, raw_settings=None, cancel=None):
     """Read a full source frame, preserving unsigned precision and orientation.
 
-    Untagged RGB/grayscale is assumed sRGB. All embedded ICC profiles and known
-    non-sRGB declarations are rejected conservatively, including at zero EV.
+    Untagged RGB/grayscale is assumed sRGB. Embedded ICC profiles are accepted
+    only when measurably equivalent to sRGB and are carried to exports; other
+    profiles and known non-sRGB declarations are rejected, including at zero EV.
     JPEG/PNG EXIF is retained with orientation normalized to 1. TIFF structural
     IFD/EXIF data is not copied because it may contain invalid source offsets.
     """
@@ -198,27 +181,11 @@ def load_source(path, raw_settings=None, cancel=None):
     if path.suffix.lower() in {".tif", ".tiff"}:
         with tifffile.TiffFile(path) as tif:
             page = tif.pages[0]
-            icc = page.tags.get(34675)
-            _check_color_metadata(icc.value if icc else None)
-            exif_tag = page.tags.get(34665)
-            colorspace = page.tags.get(40961)
-            colorspace = colorspace.value if colorspace else None
-            if exif_tag:
-                exif_data = exif_tag.value
-                if not isinstance(exif_data, dict):
-                    raise ValueError("Unsupported TIFF EXIF color metadata")
-                colorspace = exif_data.get("ColorSpace", colorspace)
-            if colorspace is not None and colorspace != 1:
-                raise ValueError("TIFF EXIF declares a non-sRGB or uncalibrated color space; convert to sRGB before correction")
-            for tag_id, expected in ((318, (0.3127, 0.329)),
-                                     (319, (0.64, 0.33, 0.30, 0.60, 0.15, 0.06))):
-                tag = page.tags.get(tag_id)
-                if tag:
-                    _check_tiff_chromaticity(tag, expected)
             if page.photometric not in {0, 1, 2} or page.extrasamples:
                 raise ValueError("Correction requires opaque grayscale or RGB TIFF")
-            if page.tags.get(301):
-                raise ValueError("TIFF TransferFunction is unsupported; convert to sRGB before correction")
+            check_tiff_page(page)
+            icc = page.tags.get(34675)
+            icc = bytes(icc.value) if icc else None
             pixels = page.asarray()
             if page.planarconfig == 2 and pixels.ndim == 3:
                 pixels = np.moveaxis(pixels, 0, -1)
@@ -227,10 +194,11 @@ def load_source(path, raw_settings=None, cancel=None):
                 pixels = np.iinfo(pixels.dtype).max - pixels
             orientation = page.tags.get(274)
             pixels = _orient(pixels, int(orientation.value) if orientation else 1)
-            return DecodedImage(np.ascontiguousarray(pixels))
+            return DecodedImage(np.ascontiguousarray(pixels), icc_profile=icc)
     with Image.open(path) as image:
         exif = image.getexif()
-        _check_color_metadata(image.info.get("icc_profile"), exif, image.info)
+        check_pillow_image(image)
+        icc = image.info.get("icc_profile") or None
         if image.mode not in {"RGB", "L", "1", "P"} or "transparency" in image.info:
             raise ValueError("Correction requires opaque 8-bit RGB/grayscale JPEG or PNG")
         if image.mode in {"1", "P"}:
@@ -251,7 +219,7 @@ def load_source(path, raw_settings=None, cancel=None):
                 nested[40962] = pixels.shape[1]
             if 40963 in nested:
                 nested[40963] = pixels.shape[0]
-        return DecodedImage(np.array(pixels, copy=True, order="C"), exif.tobytes())
+        return DecodedImage(np.array(pixels, copy=True, order="C"), exif.tobytes(), icc)
 
 
 def load_corrected_preview(path, ev, size=(1600, 1000), raw_settings=None):

@@ -18,10 +18,15 @@ Operating system:
 - Windows 11 64-bit
 
 Hardware:
-- Intel Core i5-14400F
-- NVIDIA RTX 4070 Super
+- Intel Core i5-14400F (no integrated GPU)
+- AMD Radeon RX 6600 (verified 2026-11-09; earlier drafts listed an NVIDIA RTX 4070 Super)
 - 24 GB DDR4 RAM
 - 1 TB NVMe SSD
+
+Platform constraint:
+- Windows Smart App Control is enabled. It can block unsigned native libraries
+  (observed: rawpy/LibRaw), so direct RAW decoding may be unavailable. Lightroom
+  Classic exports (sRGB JPEG/TIFF) must remain a fully supported input path.
 
 Camera:
 - Sony A7 V
@@ -158,10 +163,10 @@ Controls:
 - Output folder
 - Export corrected JPEG or TIFF
 - Video resolution
-- Frame rate: 24 / 25 / 30 / 60 FPS
+- Frame rate: any integer from 1 to 120 FPS (24 / 25 / 30 / 60 are typical)
 - Video codec: H.264 / H.265 if available
 - Quality setting
-- Hardware encoding: Auto / NVIDIA NVENC / CPU
+- Hardware encoding: Auto / NVIDIA NVENC / AMD AMF / CPU
 - Start / Cancel
 
 Show progress and error messages.
@@ -335,7 +340,7 @@ Requirements:
 - Configurable crop or padding
 - Proper output pixel format
 - Hardware encoder detection
-- NVIDIA NVENC fallback to CPU
+- Hardware encoder fallback (NVENC, then AMF, then CPU)
 - Export progress indication
 - Cancellation
 - Error logging
@@ -387,9 +392,10 @@ Requirements:
 
 Do not load an entire full-resolution image sequence into RAM.
 
-GPU video encoding through NVIDIA NVENC should be used when supported.
+GPU video encoding should be used when supported: AMD AMF on the current machine,
+NVIDIA NVENC on NVIDIA systems.
 
-Do not claim that NVENC accelerates image analysis or RAW decoding.
+Do not claim that GPU encoders accelerate image analysis or RAW decoding.
 
 ## 13. SOFTWARE ARCHITECTURE
 

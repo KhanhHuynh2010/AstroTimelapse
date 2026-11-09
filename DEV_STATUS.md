@@ -2,6 +2,59 @@
 
 Updated: 2026-11-08 (Asia/Saigon)
 
+## Phase 6a — fast RAW browsing, frame metadata, brightness metric v2
+
+Implemented and automated checks passing (2026-11-08): 172 passed, including
+the opt-in real-file test `ASTROLAPSE_ARW_DIR=<folder> pytest tests/test_phase6a.py`
+run against 3 user-supplied ILCE-7SM2 ARW files (sources unchanged).
+
+Benchmark, 175 ILCE-7SM2 ARW (4256x2848 developed), rawpy 0.28 / LibRaw 0.22.2,
+fresh preview cache: import 189.2 s -> 10.1 s; analysis 136.5 s -> 29.5 s.
+On that sequence metric v1 and v2 give near-identical curves (few pure-black
+pixels); v2 matters for frames with crushed blacks.
+
+Limitations:
+- The embedded JPEG is the camera rendering; it can differ in colour/tone from
+  the corrected preview, which is the configured RAW development.
+- Displayed RAW dimensions come from LibRaw; with the RawTherapee backend they
+  describe LibRaw's development, not necessarily RawTherapee's output size.
+- Metadata is read from the primary EXIF directory via tifffile/Pillow; non-TIFF
+  RAW containers (e.g. CR3) show n/a. Metadata is not yet used for correction.
+
+White balance fix (same date): default rawpy development used unit gains
+(1,1,1,1) and looked green. As-shot gains are now locked from the first RAW;
+verified on the ILCE-7SM2 sequence (gains R 2.398, B 1.910 from DSC00636.ARW)
+by the opt-in real-file test and a visual comparison with the camera preview.
+LibRaw output has no camera tone curve, so it looks darker/flatter than the
+embedded JPEG. Automated result after the fix: 178 passed with ASTROLAPSE_ARW_DIR.
+
+Playback and music (same date): 190 passed (3 consecutive full runs), including
+real FFmpeg 8.1.1 renders where 0.7 s and 5 s music both yield 2.0 s AAC audio
+for 48 frames at 24 FPS (checked with ffprobe). Playback on the 175-frame ARW
+sequence (offscreen, cached previews): 24 FPS original 7.31 s for 7.29 s ideal,
+30 FPS corrected 5.84 s / 5.83 s, 60 FPS corrected 2.92 s / 2.92 s with 7 frames
+dropped. Music preview was verified with a generated WAV (QMediaPlayer, muted);
+audible output and PyInstaller bundling of QtMultimedia are not yet verified.
+
+2026-11-09: Smart App Control (state On) blocks rawpy's unsigned _rawpy .pyd and
+raw_r.dll (Code Integrity events 3033/3077), so ARW analysis fails on this
+machine; browsing still works from embedded previews. Chosen workaround: the
+Lightroom route (export sRGB TIFF/JPEG, then deflicker/render in AstroLapse).
+sRGB ICC acceptance verified on the user's real Lightroom Classic 15.2 and
+Photoshop 27.0 exports (10 files: analysis, 16-bit TIFF export, CPU render;
+sources byte-identical). Automated: 212 passed, 4 skipped (rawpy blocked /
+ARW folder not set).
+
+Hardware note (2026-11-09): this machine's GPU is an AMD Radeon RX 6600
+(Win32_VideoController), not the RTX 4070 Super listed in MASTER_REQUIREMENT.md;
+NVENC fails with CUDA_ERROR_NO_DEVICE. AMF verified: real 4K H.264 and HEVC
+integration tests pass; user's 206-frame 4096x2731 JPEG sequence at 4K/20 FPS:
+h264_amf 80.3 s, libx264 95.7 s (frame preparation is now the bottleneck);
+analysis 33.8 s. Automated: 216 passed, 4 skipped.
+
+Next: Phase 6b XMP keyframes for Lightroom Classic, 6c exposure-ramp (Holy Grail)
+compensation from EXIF, 6d second-pass visual deflicker.
+
 ## Phase 5 — implemented, release validation partial
 
 ### Current delivery preference: JPEG workflow (2026-11-08)

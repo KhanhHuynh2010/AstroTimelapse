@@ -41,7 +41,8 @@ class DeflickerPanel(QWidget):
         layout.addWidget(self.ev_label)
         self.reset = QPushButton("Reset Settings")
         layout.addWidget(self.reset)
-        note = QLabel("Correction requires untagged sRGB images. Embedded ICC profiles are rejected. "
+        note = QLabel("Images must be sRGB: untagged, or with an embedded sRGB profile (Lightroom/Photoshop "
+                      "sRGB exports). Adobe RGB/ProPhoto/P3 are rejected. "
                       "Positive EV can clip highlights; inspect before exporting.")
         note.setWordWrap(True)
         layout.addWidget(note)

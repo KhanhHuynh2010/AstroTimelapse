@@ -46,7 +46,7 @@ def test_import_navigation_save_reopen(app, tmp_path):
     wait_until(app, lambda: window.preview_worker is None)
     assert window.slider.value() == 2
     assert window.browser.currentRow() == 2
-    assert window.frame_label.text() == "3 / 3"
+    assert window.frame_label.text().startswith("3 / 3 ")
     window.project_path = tmp_path / "test.astrolapse"
     assert window.save()
     sequence, current = load_project(window.project_path)

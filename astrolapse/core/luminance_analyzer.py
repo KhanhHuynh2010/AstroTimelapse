@@ -8,10 +8,19 @@ import numpy as np
 from PIL import Image
 import tifffile
 
+from .color_profile import check_pillow_image, check_tiff_page
 from .sequence_manager import Cancelled
 from .raw_decoder import RawSettings, decode_raw, is_raw
 
 EPSILON = 1e-10
+# Linear luminance below this is treated as black (about 0.8 of one 8-bit sRGB
+# code value), and at or above CLIP_LEVEL as clipped. Neither carries exposure
+# information, so the robust brightness statistic excludes both.
+BLACK_FLOOR = 2.0 ** -12
+CLIP_LEVEL = 0.99
+# Version 1 measured every pixel with a 1e-10 floor, which made brightness
+# depend on how many pixels were pure black. Older analyses must be redone.
+METRIC_VERSION = 2
 log = logging.getLogger(__name__)
 
 
@@ -41,19 +50,25 @@ def _sample(data, max_side):
 def load_luminance(path: Path, max_side=512, raw_settings=None, cancel=None):
     """Sample RGB/grayscale 8/16-bit sources, assuming an sRGB transfer function.
 
-    Embedded profiles are not transformed. Transparency and other TIFF color
-    spaces are rejected rather than measuring invisible or misinterpreted data.
+    Colour metadata is checked exactly as for correction, so a non-sRGB profile
+    fails at analysis rather than at export; accepted sRGB profiles need no
+    conversion. Transparency and other TIFF color spaces are rejected rather
+    than measuring invisible or misinterpreted data.
     EXIF orientation does not change whole-frame statistics.
     """
     if type(max_side) is not int or max_side < 1:
         raise ValueError("max_side must be a positive integer")
     if is_raw(path):
-        data = _sample(decode_raw(path, raw_settings, cancel), max_side).astype(np.float64) / 65535
+        # Half-size LibRaw output keeps the export colour/tone pipeline at a
+        # quarter of the pixels; whole-frame statistics are unaffected.
+        data = _sample(decode_raw(path, raw_settings, cancel, half_size=True),
+                       max_side).astype(np.float64) / 65535
     elif path.suffix.lower() in {".tif", ".tiff"}:
         with tifffile.TiffFile(path) as tif:
             page = tif.pages[0]
             if page.photometric not in {0, 1, 2} or page.extrasamples:
                 raise ValueError("Analysis requires opaque grayscale or RGB TIFF")
+            check_tiff_page(page)
             data = page.asarray()
             if page.planarconfig == 2 and data.ndim == 3:
                 data = np.moveaxis(data, 0, -1)
@@ -67,6 +82,7 @@ def load_luminance(path: Path, max_side=512, raw_settings=None, cancel=None):
         with Image.open(path) as image:
             if image.mode not in {"RGB", "L", "1", "P"} or "transparency" in image.info:
                 raise ValueError("Analysis requires opaque 8-bit RGB/grayscale JPEG or PNG")
+            check_pillow_image(image)
             data = _sample(np.asarray(image.convert("RGB")), max_side).astype(np.float64) / 255
     linear = srgb_to_linear(data)
     if linear.ndim == 2:
@@ -92,15 +108,20 @@ def measure_luminance(luminance):
     values = np.asarray(luminance, dtype=np.float64).ravel()
     if not values.size or not np.all(np.isfinite(values)) or np.any((values < 0) | (values > 1)):
         raise ValueError("Luminance samples must be finite values in [0, 1]")
-    logs = np.sort(np.log2(np.maximum(values, EPSILON)))
+    # Pure black and clipped pixels do not scale with exposure; including them
+    # made the statistic follow their count instead of the scene brightness.
+    signal = values[(values > BLACK_FLOOR) & (values < CLIP_LEVEL)]
+    if signal.size < max(16, values.size // 100):
+        signal = np.clip(values, BLACK_FLOOR, 1.0)
+    logs = np.sort(np.log2(signal))
     trim = int(logs.size * 0.1)
     trimmed = logs[trim:logs.size - trim] if trim else logs
     return FrameStatistics(
         brightness=float(2 ** np.mean(trimmed)), mean=float(np.mean(values)),
         median=float(np.median(values)), p10=float(np.percentile(values, 10)),
         p90=float(np.percentile(values, 90)),
-        dark_fraction=float(np.mean(values <= EPSILON)),
-        clipped_fraction=float(np.mean(values >= 0.99)))
+        dark_fraction=float(np.mean(values <= BLACK_FLOOR)),
+        clipped_fraction=float(np.mean(values >= CLIP_LEVEL)))
 
 
 def validate_window(window):
@@ -163,21 +184,23 @@ class Analysis:
     signatures: list
     window: int = 21
     raw_settings_key: str | None = None
+    metric_version: int = METRIC_VERSION
 
     def matches_sources(self, paths, raw_settings=None):
+        """Also False for analyses measured with an outdated brightness metric."""
         key = (raw_settings or RawSettings()).cache_key() if any(is_raw(p) for p in paths) else None
-        return (len(paths) == len(self.frames) and self.raw_settings_key == key and
+        return (self.metric_version == METRIC_VERSION and len(paths) == len(self.frames) and self.raw_settings_key == key and
                 self.signatures == [source_signature(p) for p in paths])
 
     def to_dict(self):
-        return {"version": 1, "frames": [asdict(frame) for frame in self.frames],
+        return {"version": self.metric_version, "frames": [asdict(frame) for frame in self.frames],
                 "target": self.target, "signatures": self.signatures, "window": self.window,
                 "raw_settings_key": self.raw_settings_key}
 
     @classmethod
     def from_dict(cls, data, count):
         try:
-            if data["version"] != 1:
+            if data["version"] not in (1, METRIC_VERSION):
                 raise ValueError("Unsupported analysis version")
             validate_window(data["window"])
             raw_key = data.get("raw_settings_key")
@@ -204,7 +227,7 @@ class Analysis:
                 if signature is not None and (not isinstance(signature, list) or len(signature) != 2 or
                     any(type(v) is not int or v < 0 for v in signature)):
                     raise ValueError("Invalid source signature")
-            return cls(frames, target, signatures, data["window"], raw_key)
+            return cls(frames, target, signatures, data["window"], raw_key, data["version"])
         except (KeyError, TypeError, OverflowError) as error:
             raise ValueError("Invalid saved analysis") from error
 

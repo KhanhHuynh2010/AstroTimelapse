@@ -114,10 +114,11 @@ def test_real_auto_selection_uses_runtime_encoder_or_falls_back(tmp_path, video_
     destination = tmp_path / "automatic.mp4"
     result = render_video(paths, analysis, DeflickerSettings(strength=0), destination,
         VideoSettings(hardware="auto", ffmpeg_path=ffmpeg), Event())
-    assert result.encoder in {"libx264", "h264_nvenc"}
-    if "h264_nvenc" in capabilities.encoders and result.encoder == "libx264":
-        # Advertising an encoder does not guarantee CUDA hardware/driver access.
-        assert result.warnings
+    assert result.encoder in {"libx264", "h264_nvenc", "h264_amf"}
+    order = [name for name in ("h264_nvenc", "h264_amf", "libx264") if name in capabilities.encoders]
+    # Advertising an encoder does not guarantee that GPU is present: every
+    # encoder tried before the one that succeeded must be reported.
+    assert len(result.warnings) == order.index(result.encoder)
     probe = json.loads(_run([ffprobe, "-v", "error", "-select_streams", "v:0",
         "-count_frames", "-show_entries", "stream=nb_read_frames,codec_name",
         "-of", "json", str(destination)]).stdout)
@@ -152,3 +153,24 @@ def test_real_hevc_cpu_30fps_when_available(tmp_path, video_tools):
     assert len(frames) == 3
     np.testing.assert_allclose(frames[:, 8:28, 20:44].mean(axis=(1, 2, 3)), levels, atol=5, rtol=0)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["hevc.mp4", "photos"]
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+def test_real_amd_amf_render_when_this_machine_supports_it(tmp_path, video_tools, codec):
+    ffmpeg, ffprobe = video_tools
+    encoder = "h264_amf" if codec == "h264" else "hevc_amf"
+    if encoder not in detect_capabilities(ffmpeg).encoders:
+        pytest.skip(f"FFmpeg does not advertise {encoder}")
+    probe = subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1",
+                            "-pix_fmt", "yuv420p", "-c:v", encoder, "-f", "null", "-"], capture_output=True,
+                           timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if probe.returncode:
+        pytest.skip(f"{encoder} is advertised but no usable AMD GPU/driver is present")
+    paths, levels, analysis = _sequence(tmp_path)
+    result = render_video(paths, analysis, DeflickerSettings(), tmp_path / "amf.mp4",
+                          VideoSettings(resolution="4k", codec=codec, hardware="amf"), Event())
+    assert result.encoder == encoder and not result.warnings
+    streams = json.loads(_run([ffprobe, "-v", "error", "-show_entries", "stream=codec_name,width,height,nb_frames",
+                               "-of", "json", result.path]).stdout)["streams"][0]
+    assert (streams["width"], streams["height"]) == (3840, 2160)
+    assert streams["codec_name"] == codec.replace("h265", "hevc") and int(streams["nb_frames"]) == len(paths)

@@ -149,3 +149,40 @@ close again once the worker stops. A single large image decode cannot be interru
 Application logs are stored in the OS application-local-data directory under
 `AstroLapse`, as `astrolapse.log`. Import warnings are also visible in the UI;
 hover over the warning label for the full list.
+
+## Playback and music
+
+- Press **Play** (or Space) to preview the sequence at the video frame rate set in
+  Render Video. With Preview set to Corrected, the deflicker correction is applied.
+  Playback uses the cached previews (for RAW, the camera-embedded JPEG), so it shows
+  timing and flicker, not final rendering quality. Late frames are skipped to stay
+  in time with the music. Clicking a frame, the slider or the graph stops playback.
+- **Import Music** chooses an MP3, WAV, M4A, AAC, FLAC, OGG or Opus file. It plays
+  during playback and is added to rendered videos as AAC. Music longer than the
+  video is cut with a 2-second fade-out; shorter music ends in silence. The bar
+  under the viewer shows the video length so you can pick a matching track.
+  Clear the music in the Render Video dialog. The music file is never modified.
+
+## Speed (frame rate)
+
+The **Speed** box next to Play sets how many photos are shown per second, from 1 to
+120 FPS. Lower values make the timelapse slower and longer; the label beside the
+slider shows the current time and total video length. Changes apply immediately,
+even while playing, and are used by Render Video (they can also be changed there).
+
+Export Images and Render Video analyze the sequence automatically if it has not
+been analyzed yet, then open their dialog.
+
+## Lightroom workflow (no RAW decoder needed)
+
+Use this when AstroLapse cannot decode RAW, for example when Windows Smart App
+Control blocks the optional RAW decoder (the import warnings say so).
+
+1. In Lightroom Classic, edit the sequence and export it with **File Settings:
+   TIFF, 16 bits/component, Color Space sRGB** (or JPEG, sRGB). Keep file names
+   in sequence order and do not resize unless you want smaller video frames.
+2. In AstroLapse, **Import Images** from the export folder, then Analyze,
+   check the graph, Play, and Render Video or Export Images.
+
+Images must be sRGB. Exports in Adobe RGB, ProPhoto RGB or Display P3 are
+rejected with the profile name; export them again as sRGB.

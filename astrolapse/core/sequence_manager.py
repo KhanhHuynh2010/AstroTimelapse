@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 
 from PIL import Image
 
+from .frame_metadata import FrameMetadata, read_metadata
 from .image_loader import dimensions, load_preview
-from .raw_decoder import RAW_EXTENSIONS, RawSettings, is_raw
+from .raw_decoder import RAW_EXTENSIONS, RawSettings, is_raw, rawpy_unavailable_reason, resolve_white_balance
 
 if TYPE_CHECKING:
     from .luminance_analyzer import Analysis
@@ -48,6 +49,8 @@ class Sequence:
     frames: list[str] = field(default_factory=list)
     sizes: list[tuple[int, int]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # Read from the sources at every import; not persisted in project files.
+    metadata: list[FrameMetadata] = field(default_factory=list)
     analysis: "Analysis | None" = None
     smoothing_window: int = 21
     deflicker_settings: "DeflickerSettings" = field(default_factory=_default_deflicker_settings)
@@ -72,7 +75,8 @@ class PreviewCache:
         stat = source.stat()
         key = f"v1:{source.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{thumbnail}"
         if is_raw(source):
-            key += ":raw:" + self.raw_settings.cache_key()
+            # Preview 2: camera-embedded JPEG with a RAW-decode fallback.
+            key += ":raw:" + self.raw_settings.cache_key() + ":preview:2"
         return self.root / (hashlib.sha256(key.encode()).hexdigest() + ".jpg")
 
     def get(self, source: Path, thumbnail=False, cancel=None):
@@ -112,6 +116,17 @@ def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args
     if not paths:
         raise ValueError("No supported JPEG, PNG, TIFF or candidate RAW images found")
     result = Sequence(str(folder.resolve()))
+    unavailable = (rawpy_unavailable_reason() if settings.backend == "rawpy" and any(map(is_raw, paths))
+                   else None)
+    if unavailable:
+        # Browsing still works from embedded previews; say why processing will fail.
+        result.warnings.append(unavailable)
+    else:
+        settings, warning = resolve_white_balance(settings, paths)
+        if warning:
+            result.warnings.append(warning)
+    # The cache belongs to this import; previews must use the locked gains.
+    cache.raw_settings = settings
     result.raw_settings = settings
     seen = set()
     numbers = {}
@@ -124,6 +139,7 @@ def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args
         seen.add(key)
         # Keep unreadable/missing entries, preserving the exact frame order.
         result.frames.append(str(path.resolve()))
+        result.metadata.append(read_metadata(path))
         try:
             if is_raw(path):
                 preview_path = cache.get(path, cancel=cancel)

@@ -48,7 +48,12 @@ def write_synthetic_dng(path, value, width=64, height=48):
 
 @pytest.fixture(scope="module")
 def real_rawpy():
-    return pytest.importorskip("rawpy", reason="Optional rawpy is required for real synthetic DNG checks")
+    try:
+        import rawpy
+    except (ImportError, OSError) as error:
+        # Includes Windows Smart App Control blocking the unsigned LibRaw DLL.
+        pytest.skip(f"Optional rawpy is required for real synthetic DNG checks: {error}")
+    return rawpy
 
 
 def test_real_generic_dng_decode_precision_dimensions_and_monotonicity(tmp_path, real_rawpy):
@@ -72,7 +77,7 @@ def test_real_dng_import_analysis_and_exact_zero_strength_tiff_export(tmp_path, 
     source.mkdir()
     for index, value in enumerate((256, 512, 256, 512, 256)):
         write_synthetic_dng(source / f"frame{index}.dng", value)
-    settings = RawSettings(white_balance=(1.5, 1, 1.2, 1))
+    settings = RawSettings(white_balance=(1.5, 1, 1.2, 1), white_balance_source="custom")
     sequence = scan(source, PreviewCache(tmp_path / "cache", settings), Event(), raw_settings=settings)
     assert len(sequence.frames) == 5
     assert not sequence.warnings
@@ -82,7 +87,7 @@ def test_real_dng_import_analysis_and_exact_zero_strength_tiff_export(tmp_path, 
     assert all(not frame.error for frame in analysis.frames)
     assert analysis.frames[0].brightness < analysis.frames[1].brightness
     assert analysis.matches_sources(sequence.frames, settings)
-    different = RawSettings(white_balance=(2, 1, 1.2, 1))
+    different = RawSettings(white_balance=(2, 1, 1.2, 1), white_balance_source="custom")
     assert not analysis.matches_sources(sequence.frames, different)
     assert PreviewCache(tmp_path / "cache", different).path(Path(sequence.frames[0])) != (
         PreviewCache(tmp_path / "cache", settings).path(Path(sequence.frames[0])))

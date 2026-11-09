@@ -83,7 +83,7 @@ def load_project(path: Path):
                 raise ValueError("Saved exposure corrections do not match analysis/settings")
         if not sequence.analysis.matches_sources(sequence.frames, sequence.raw_settings):
             sequence.analysis = None
-            sequence.warnings.append("Saved analysis discarded because sources or RAW settings changed; analyze again")
+            sequence.warnings.append("Saved analysis discarded because sources, RAW settings or the analysis method changed; analyze again")
     elif data.get("corrections_ev") is not None:
         raise ValueError("Exposure corrections require saved analysis")
     return sequence, current

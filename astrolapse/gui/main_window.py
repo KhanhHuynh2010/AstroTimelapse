@@ -1,13 +1,14 @@
+from dataclasses import replace
 import logging
 from pathlib import Path
 import sys
 from threading import Event
 
-from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths
+from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths, QTimer
 from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QSlider, QFileDialog, QMessageBox, QProgressBar, QSpinBox)
+    QSlider, QFileDialog, QMessageBox, QProgressBar, QSpinBox, QTabWidget)
 
 from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
@@ -16,10 +17,13 @@ from astrolapse.core.luminance_analyzer import source_signature
 from astrolapse.core.deflicker_engine import (DeflickerSettings, calculate_corrections,
                                              load_corrected_preview)
 from astrolapse.export.image_exporter import ExportSettings, export_sequence
-from astrolapse.export.video_encoder import VideoSettings, render_video
+from astrolapse.export.video_encoder import (AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings,
+                                             render_video)
 from astrolapse.core.raw_decoder import RawSettings, RAW_EXTENSIONS
 from .image_viewer import ImageViewer
 from .luminance_chart import LuminanceChart
+from .frame_table import FrameTable
+from .playback import Playback
 from .deflicker_panel import DeflickerPanel
 from .export_dialog import ImageExportDialog
 from .video_dialog import VideoRenderDialog
@@ -210,6 +214,8 @@ class MainWindow(QMainWindow):
         self.restore_index = 0
         self.pending_project = None
         self.thumbnails = []
+        # "export" or "render": open that dialog once a requested analysis completes.
+        self.after_analysis = None
         toolbar = self.addToolBar("Project")
         toolbar.setMovable(False)
         self.actions = []
@@ -232,6 +238,9 @@ class MainWindow(QMainWindow):
         self.render_action = QAction("Render Video", self)
         self.render_action.triggered.connect(self.render_images)
         toolbar.addAction(self.render_action)
+        self.music_action = QAction("Import Music", self)
+        self.music_action.triggered.connect(self.import_music)
+        toolbar.addAction(self.music_action)
         self.raw_action = QAction("RAW Settings", self)
         self.raw_action.triggered.connect(self.edit_raw_settings)
         toolbar.addAction(self.raw_action)
@@ -255,6 +264,9 @@ class MainWindow(QMainWindow):
         content = QVBoxLayout(right)
         self.viewer = ImageViewer()
         content.addWidget(self.viewer, 1)
+        self.preview_source = QLabel()
+        self.preview_source.setWordWrap(True)
+        content.addWidget(self.preview_source)
         navigation = QHBoxLayout()
         self.previous = QPushButton("Previous")
         self.next = QPushButton("Next")
@@ -263,7 +275,22 @@ class MainWindow(QMainWindow):
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.valueChanged.connect(self.navigate)
         self.frame_label = QLabel("0 / 0")
-        for widget in (self.previous, self.slider, self.next, self.frame_label):
+        self.play_button = QPushButton("Play")
+        self.play_button.setToolTip("Play the sequence at the video frame rate (Space)")
+        self.play_button.clicked.connect(self.toggle_playback)
+        self.music_label = QLabel()
+        self.speed = QSpinBox()
+        self.speed.setRange(MIN_FPS, MAX_FPS)
+        self.speed.setSuffix(" FPS")
+        self.speed.setValue(VideoSettings().fps)
+        self.speed.setToolTip("Timelapse speed: frames shown per second in playback and the rendered video. "
+                              "Lower is slower and longer. Can be changed while playing.")
+        self.speed.valueChanged.connect(self.speed_changed)
+        self.playback = Playback(self)
+        self.playback.frame_ready.connect(self.show_playback_frame)
+        self.playback.finished.connect(self.playback_finished)
+        for widget in (self.play_button, self.speed, self.previous, self.slider, self.next, self.frame_label,
+                       self.music_label):
             navigation.addWidget(widget)
         content.addLayout(navigation)
         analysis_controls = QHBoxLayout()
@@ -274,13 +301,18 @@ class MainWindow(QMainWindow):
         self.smoothing.setValue(21)
         self.smoothing.editingFinished.connect(self.smoothing_changed)
         analysis_controls.addWidget(self.smoothing)
-        analysis_note = QLabel("Analysis assumes sRGB; correction rejects embedded ICC profiles.")
+        analysis_note = QLabel("Images must be sRGB (untagged or with an embedded sRGB profile).")
         analysis_note.setWordWrap(True)
         analysis_controls.addWidget(analysis_note, 1)
         content.addLayout(analysis_controls)
         self.chart = LuminanceChart()
         self.chart.frame_selected.connect(self.navigate)
-        content.addWidget(self.chart)
+        self.frame_table = FrameTable()
+        self.frame_table.frame_selected.connect(self.navigate)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.chart, "Luminance graph")
+        self.tabs.addTab(self.frame_table, "Frames")
+        content.addWidget(self.tabs)
         self.analysis_info = QLabel("No analysis yet")
         self.analysis_info.setWordWrap(True)
         content.addWidget(self.analysis_info)
@@ -306,6 +338,10 @@ class MainWindow(QMainWindow):
             action.setShortcut(QKeySequence(key))
             action.triggered.connect(lambda checked=False, step=offset: self.navigate(self.current + step))
             self.addAction(action)
+        play_action = QAction(self)
+        play_action.setShortcut(QKeySequence(Qt.Key.Key_Space))
+        play_action.triggered.connect(self.toggle_playback)
+        self.addAction(play_action)
         self.setStyleSheet("QWidget { background: #20242b; color: #e6e9ee; } "
                            "QPushButton, QToolBar { background: #303844; padding: 7px; } "
                            "QListWidget::item:selected { background: #365c87; }")
@@ -320,17 +356,22 @@ class MainWindow(QMainWindow):
         self.actions[3].setEnabled(bool(count) and not busy)
         self.analyze_action.setEnabled(bool(count) and not busy)
         analyzed = bool(self.sequence and self.sequence.analysis)
-        self.export_action.setEnabled(analyzed and bool(self.corrections) and
-                                      all(ev is not None for ev in self.corrections) and not busy)
+        # Without analysis these actions analyze first, then open their dialog.
+        self.export_action.setEnabled(bool(count) and not busy)
         self.render_action.setEnabled(self.export_action.isEnabled())
         self.raw_action.setEnabled(not busy)
         self.deflicker.setEnabled(analyzed and not busy)
         self.smoothing.setEnabled(bool(count) and not busy)
         self.browser.setEnabled(not importing)
         self.chart.setEnabled(not importing)
+        self.frame_table.setEnabled(not importing)
         self.slider.setEnabled(bool(count) and not importing)
         self.previous.setEnabled(self.current > 0 and not importing)
         self.next.setEnabled(self.current < count - 1 and not importing)
+        self.play_button.setEnabled(bool(count) and not busy)
+        self.speed.setEnabled(bool(count) and not busy)
+        self.play_button.setText("Pause" if self.playback.playing else "Play")
+        self.music_action.setEnabled(bool(count) and not busy)
 
     def confirm_discard(self):
         if not self.dirty:
@@ -343,6 +384,7 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Discard
 
     def new_project(self):
+        self.stop_playback()
         if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         if not self.confirm_discard():
@@ -362,6 +404,9 @@ class MainWindow(QMainWindow):
         self.viewer.message("Import an image folder to begin")
         self.chart.set_analysis(None)
         self.chart.set_corrected(None)
+        self.frame_table.set_sequence(None)
+        self.music_label.clear()
+        self.preview_source.clear()
         self.analysis_info.setText("No analysis yet")
         self.set_smoothing(21)
         self.deflicker.set_settings(DeflickerSettings())
@@ -380,6 +425,7 @@ class MainWindow(QMainWindow):
                      analysis=None, smoothing_window=21, warnings=None,
                      deflicker_settings=None, export_settings=None, video_settings=None,
                      raw_settings=None, mark_dirty=False):
+        self.stop_playback()
         if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         self.pending_analysis, self.pending_window = analysis, smoothing_window
@@ -414,7 +460,7 @@ class MainWindow(QMainWindow):
         if self.import_worker.cancel.is_set():
             return
         self.sequence = sequence
-        sequence.raw_settings = self.pending_raw_settings
+        # Scan returns the settings with as-shot white balance locked for this sequence.
         self.raw_settings = sequence.raw_settings
         self.cache = self.pending_cache
         sequence.smoothing_window = self.pending_window
@@ -425,12 +471,13 @@ class MainWindow(QMainWindow):
                 **_raw_options(sequence.frames, sequence.raw_settings)):
             sequence.analysis = self.pending_analysis
         elif self.pending_analysis:
-            sequence.warnings.append("Saved analysis discarded because source files or RAW settings changed; analyze again")
+            sequence.warnings.append("Saved analysis discarded because source files, RAW settings or the analysis method changed; analyze again")
         sequence.warnings.extend(w for w in self.pending_warnings if w not in sequence.warnings)
         self.pending_analysis = None
         self.set_smoothing(sequence.smoothing_window)
         self.chart.set_analysis(sequence.analysis)
         self.deflicker.set_settings(sequence.deflicker_settings)
+        self.frame_table.set_sequence(sequence)
         if self.pending_project is None:
             self.deflicker.mode.blockSignals(True)
             self.deflicker.mode.setCurrentIndex(0)
@@ -457,6 +504,7 @@ class MainWindow(QMainWindow):
         self.warnings.setText("\n".join(sequence.warnings[:6]) +
                               (f"\n… {len(sequence.warnings)} warnings total" if len(sequence.warnings) > 6 else ""))
         self.warnings.setToolTip("\n".join(sequence.warnings))
+        self.update_music_label()
         self.navigate(self.restore_index)
         self.dirty = self.pending_dirty or self.project_path is None
 
@@ -522,6 +570,7 @@ class MainWindow(QMainWindow):
             self.dirty = True
 
     def start_analysis(self, reuse=False):
+        self.stop_playback()
         if not self.sequence or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         value = self.smoothing.value()
@@ -561,6 +610,9 @@ class MainWindow(QMainWindow):
         worker = self.analysis_worker
         self.analysis_worker = None
         worker.deleteLater()
+        action, self.after_analysis = self.after_analysis, None
+        if action and not worker.cancel.is_set() and self.sequence and self.sequence.analysis:
+            QTimer.singleShot(0, self.export_images if action == "export" else self.render_images)
         self.set_smoothing(self.sequence.smoothing_window)
         self.progress.hide()
         self.cancel_button.hide()
@@ -573,6 +625,7 @@ class MainWindow(QMainWindow):
         estimated = [None if ev is None or frame.brightness is None else frame.brightness * 2 ** ev
                      for frame, ev in zip(analysis.frames, self.corrections)] if analysis else None
         self.chart.set_corrected(estimated)
+        self.frame_table.set_analysis(analysis, self.corrections)
 
     def deflicker_changed(self):
         if not self.sequence or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
@@ -583,14 +636,35 @@ class MainWindow(QMainWindow):
         self.update_analysis_info()
         self.request_preview()
 
+    def ensure_analysis(self, action):
+        """Return True when export/render can proceed; otherwise analyze first."""
+        if not self.sequence:
+            return False
+        if not self.sequence.analysis:
+            self.after_analysis = action
+            self.start_analysis()
+            self.statusBar().showMessage(f"Analyzing first; the {action} dialog opens when analysis finishes…")
+            return False
+        failed = [str(index + 1) for index, ev in enumerate(self.corrections) if ev is None]
+        if failed:
+            reasons = list(dict.fromkeys(frame.error for frame in self.sequence.analysis.frames if frame.error))
+            summary = "all frames" if len(failed) == len(self.corrections) else (
+                "frames " + ", ".join(failed[:20]) + (" …" if len(failed) > 20 else ""))
+            newline = chr(10)
+            self.show_error(f"Cannot export or render: {summary} could not be analyzed."
+                            + newline * 2 + "Reason: " + newline.join(reasons[:2]))
+            return False
+        return True
+
     def export_images(self):
-        if not self.sequence or not self.sequence.analysis:
+        if not self.ensure_analysis("export"):
             return
         dialog = ImageExportDialog(self.sequence.folder, self.sequence.export_settings, self)
         if dialog.exec():
             self.start_export(dialog.destination(), dialog.settings())
 
     def start_export(self, destination, settings=None):
+        self.stop_playback()
         if not self.sequence or not self.sequence.analysis or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         settings = settings or self.sequence.export_settings
@@ -633,13 +707,15 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def render_images(self):
-        if not self.sequence or not self.sequence.analysis:
+        if not self.ensure_analysis("render"):
             return
         dialog = VideoRenderDialog(self.sequence.folder, self.sequence.video_settings, self)
         if dialog.exec():
             self.start_video_render(dialog.destination(), dialog.settings())
+            self.update_music_label()
 
     def start_video_render(self, destination, settings=None):
+        self.stop_playback()
         if not self.sequence or not self.sequence.analysis or self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             return
         settings = settings or self.sequence.video_settings
@@ -670,9 +746,10 @@ class MainWindow(QMainWindow):
         details = self.video_outcome
         if result.warnings:
             details += "\n\n" + "\n\n".join(result.warnings)
-            cpu_fallback = result.encoder in {"libx264", "libx265"} and any(
-                "nvenc" in warning.lower() for warning in result.warnings)
-            summary = "CPU fallback" if cpu_fallback else f"{len(result.warnings)} render warning(s)"
+            fallback = any("fall" in warning.lower() for warning in result.warnings)
+            cpu = result.encoder in {"libx264", "libx265"}
+            summary = (("CPU fallback" if cpu else f"fallback to {result.encoder}") if fallback
+                       else f"{len(result.warnings)} render warning(s)")
             self.video_outcome += f" | {summary}; details in tooltip"
             for warning in result.warnings:
                 log.warning("Video render warning: %s", warning)
@@ -717,6 +794,7 @@ class MainWindow(QMainWindow):
         self.analysis_info.setToolTip("\n".join(errors))
 
     def navigate(self, index):
+        self.stop_playback()
         if not self.sequence or not 0 <= index < len(self.sequence.frames):
             return
         if self.current != index:
@@ -728,13 +806,15 @@ class MainWindow(QMainWindow):
         self.browser.blockSignals(True)
         self.browser.setCurrentRow(index)
         self.browser.blockSignals(False)
-        self.frame_label.setText(f"{index + 1} / {len(self.sequence.frames)}")
+        self.frame_label.setText(self.frame_text(index))
         self.chart.set_current(index)
+        self.frame_table.set_current(index)
         self.update_analysis_info()
         self.request_preview()
         self.update_controls()
 
     def request_preview(self):
+        self.stop_playback()
         self.preview_token += 1
         if not self.sequence:
             self.pending_preview = None
@@ -748,7 +828,15 @@ class MainWindow(QMainWindow):
                 return
             signature = self.sequence.analysis.signatures[self.current]
             raw_key = self.sequence.analysis.raw_settings_key
-        self.pending_preview = (self.preview_token, self.sequence.frames[self.current], ev, signature, raw_key)
+        path = self.sequence.frames[self.current]
+        if Path(path).suffix.lower() not in RAW_EXTENSIONS:
+            self.preview_source.clear()
+        elif ev is None:
+            self.preview_source.setText("Original: camera-embedded JPEG preview when available "
+                                        "(camera rendering, not the RAW development used for export)")
+        else:
+            self.preview_source.setText("Corrected: developed from RAW with the current RAW settings")
+        self.pending_preview = (self.preview_token, path, ev, signature, raw_key)
         self.viewer.message("Loading corrected preview…" if ev is not None else "Loading original preview…")
         self.start_preview()
 
@@ -773,6 +861,118 @@ class MainWindow(QMainWindow):
         self.preview_worker.deleteLater()
         self.preview_worker = None
         self.start_preview()
+
+    def stop_playback(self):
+        """Stop without returning to the last played frame (a user action takes over)."""
+        if self.playback.playing:
+            self.playback.stop(emit=False)
+            self.update_controls()
+
+    def toggle_playback(self):
+        if self.playback.playing:
+            self.playback.stop()
+            return
+        if not self.sequence or not self.play_button.isEnabled():
+            return
+        frames, cache = list(self.sequence.frames), self.cache
+        start = self.current if self.current < len(frames) - 1 else 0
+        corrections = None
+        if self.deflicker.corrected() and self.corrections:
+            corrections = list(self.corrections)
+
+        def preview_path(index):
+            # Runs on the loader thread; previews were cached during import.
+            try:
+                path = cache.path(Path(frames[index]))
+            except OSError:
+                return None
+            return path if path.exists() else None
+
+        settings = self.sequence.video_settings
+        size = (max(64, self.viewer.width()), max(64, self.viewer.height()))
+        self.preview_token += 1
+        self.pending_preview = None
+        self.preview_source.setText(
+            ("Playback (corrected): exposure correction applied to cached previews" if corrections else
+             "Playback (original): cached previews") + f" at {settings.fps} FPS; final quality is in Render Video")
+        self.playback.start(preview_path, len(frames), start, settings.fps, size, corrections,
+                            settings.audio_path)
+        self.update_controls()
+
+    def show_playback_frame(self, index, image):
+        if not self.sequence or index >= len(self.sequence.frames):
+            return
+        if image is None:
+            self.viewer.message(f"Frame {index + 1} preview unavailable")
+        else:
+            self.viewer.show_image(image)
+        self.slider.blockSignals(True)
+        self.slider.setValue(index)
+        self.slider.blockSignals(False)
+        self.frame_label.setText(self.frame_text(index))
+        self.chart.set_current(index)
+
+    def playback_finished(self, index):
+        self.update_controls()
+        if self.sequence:
+            self.navigate(index)
+
+    def import_music(self):
+        if not self.sequence:
+            return
+        pattern = " ".join("*" + extension for extension in sorted(AUDIO_EXTENSIONS))
+        filename, _ = QFileDialog.getOpenFileName(self, "Import music", str(Path(self.sequence.folder).parent),
+                                                  f"Audio ({pattern})")
+        if filename:
+            self.set_music(filename)
+
+    def set_music(self, filename):
+        try:
+            settings = replace(self.sequence.video_settings,
+                               audio_path=str(Path(filename).resolve()) if filename else "")
+        except ValueError as error:
+            self.show_error(str(error))
+            return
+        self.stop_playback()
+        self.sequence.video_settings = settings
+        self.dirty = True
+        self.update_music_label()
+
+    def update_music_label(self):
+        if not self.sequence:
+            self.music_label.clear()
+            return
+        settings = self.sequence.video_settings
+        self.speed.blockSignals(True)
+        self.speed.setValue(settings.fps)
+        self.speed.blockSignals(False)
+        music = Path(settings.audio_path).name if settings.audio_path else "no music"
+        self.music_label.setText(f"Music: {music}")
+        self.music_label.setToolTip(settings.audio_path)
+        self.frame_label.setText(self.frame_text(self.current))
+
+    @staticmethod
+    def format_time(seconds):
+        return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+
+    def frame_text(self, index):
+        """Frame position plus its time in the video at the current speed."""
+        if not self.sequence:
+            return "0 / 0"
+        count, fps = len(self.sequence.frames), self.sequence.video_settings.fps
+        return (f"{index + 1} / {count}   {self.format_time(index / fps)} / "
+                f"{self.format_time(count / fps)}")
+
+    def speed_changed(self, fps):
+        if not self.sequence or fps == self.sequence.video_settings.fps:
+            return
+        self.sequence.video_settings = replace(self.sequence.video_settings, fps=fps)
+        self.dirty = True
+        self.playback.change_fps(fps)
+        index = self.playback.last_index if self.playback.playing else self.current
+        self.frame_label.setText(self.frame_text(index))
+        self.statusBar().showMessage(
+            f"Speed {fps} FPS: video length {self.format_time(len(self.sequence.frames) / fps)}")
 
     def save(self):
         if not self.sequence:
@@ -819,6 +1019,7 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "AstroLapse", message)
 
     def closeEvent(self, event):
+        self.stop_playback()
         if self.import_worker or self.analysis_worker or self.export_worker or self.video_worker:
             self.cancel_import()
             self.statusBar().showMessage("Background work is stopping. Close again after it finishes.")

@@ -22,7 +22,7 @@ def _sources(tmp_path):
 
 
 @pytest.mark.parametrize("data", [None, [], {"resolution": []}, {"resolution": "8k"},
-    {"fps": True}, {"fps": 23}, {"codec": "vp9"}, {"hardware": "amd"},
+    {"fps": True}, {"fps": 0}, {"fps": 121}, {"fps": 23.976}, {"codec": "vp9"}, {"hardware": "amd"},
     {"quality": -1}, {"quality": 52}, {"quality": 20.0}, {"fit": "stretch"},
     {"ffmpeg_path": None}, {"ffmpeg_path": "bad\0path"}, {"extra": 1}])
 def test_invalid_video_settings(data):
@@ -211,3 +211,34 @@ def test_cancel_terminates_child_and_unblocks_pipe_writer(tmp_path, monkeypatch)
     thread.join(timeout=3)
     assert not thread.is_alive() and released.is_set()
     assert len(errors) == 1 and isinstance(errors[0], Cancelled)
+
+
+def test_amd_amf_selection_command_and_auto_order():
+    caps = video.VideoCapabilities("ffmpeg.exe", ["libx264", "libx265", "h264_nvenc", "hevc_nvenc",
+                                                  "h264_amf", "hevc_amf"])
+    assert video._encoder_candidates(video.VideoSettings(), caps) == ["h264_nvenc", "h264_amf", "libx264"]
+    assert video._encoder_candidates(video.VideoSettings(hardware="amf", codec="h265"), caps) == ["hevc_amf"]
+    command = video._command("ffmpeg", "o.mp4", video.VideoSettings(quality=18), "h264_amf", 10)
+    assert command[command.index("-rc") + 1] == "cqp"
+    assert all(command[command.index(flag) + 1] == "18" for flag in ("-qp_i", "-qp_p", "-qp_b"))
+    hevc = video._command("ffmpeg", "o.mp4", video.VideoSettings(codec="h265", quality=22), "hevc_amf", 10)
+    assert "-qp_b" not in hevc and hevc[hevc.index("-qp_p") + 1] == "22" and "hvc1" in hevc
+    assert "-crf" not in command and video.is_hardware_encoder("hevc_amf")
+
+
+def test_auto_falls_through_failed_nvenc_and_amf_to_cpu(tmp_path, monkeypatch):
+    _capabilities(monkeypatch, ("h264_nvenc", "h264_amf", "libx264"))
+    attempts = []
+
+    def run(executable, output, settings, encoder, *args, **kwargs):
+        attempts.append(encoder)
+        output.write_bytes(b"video")
+        if encoder != "libx264":
+            raise video.FFmpegError(f"{encoder}: no device")
+
+    monkeypatch.setattr(video, "_run_attempt", run)
+    paths, analysis = _sources(tmp_path)
+    result = video.render_video(paths, analysis, DeflickerSettings(), tmp_path / "out.mp4",
+                                video.VideoSettings(), Event())
+    assert attempts == ["h264_nvenc", "h264_amf", "libx264"] and result.encoder == "libx264"
+    assert "falling back to h264_amf" in result.warnings[0] and "falling back to libx264" in result.warnings[1]

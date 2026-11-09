@@ -25,6 +25,10 @@ log = logging.getLogger(__name__)
 _RESOLUTIONS = {"1080p": (1920, 1080), "4k": (3840, 2160)}
 _STALL_SECONDS = 120.0
 _PROBE_SECONDS = 15.0
+MIN_FPS, MAX_FPS = 1, 120
+AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"})
+AUDIO_FADE_SECONDS = 2.0
+AUDIO_BITRATE = "192k"
 
 
 @dataclass(frozen=True)
@@ -36,19 +40,26 @@ class VideoSettings:
     quality: int = 20
     fit: str = "pad"
     ffmpeg_path: str = ""
+    # Optional music: trimmed to the video length with a fade-out, or padded
+    # with silence when shorter. The audio file is only read.
+    audio_path: str = ""
 
     def __post_init__(self):
         for name, choices in (("resolution", _RESOLUTIONS), ("codec", {"h264", "h265"}),
-                              ("hardware", {"auto", "nvenc", "cpu"}), ("fit", {"pad", "crop"})):
+                              ("hardware", {"auto", "nvenc", "amf", "cpu"}), ("fit", {"pad", "crop"})):
             value = getattr(self, name)
             if not isinstance(value, str) or value not in choices:
                 raise ValueError(f"Unsupported video {name}: {value!r}")
-        if type(self.fps) is not int or self.fps not in {24, 25, 30, 60}:
-            raise ValueError("Video FPS must be 24, 25, 30 or 60")
+        if type(self.fps) is not int or not MIN_FPS <= self.fps <= MAX_FPS:
+            raise ValueError(f"Video FPS must be an integer from {MIN_FPS} to {MAX_FPS}")
         if type(self.quality) is not int or not 0 <= self.quality <= 51:
             raise ValueError("Video quality must be an integer from 0 to 51")
         if not isinstance(self.ffmpeg_path, str) or "\0" in self.ffmpeg_path:
             raise ValueError("Invalid FFmpeg executable path")
+        if not isinstance(self.audio_path, str) or "\0" in self.audio_path:
+            raise ValueError("Invalid music file path")
+        if self.audio_path and Path(self.audio_path).suffix.lower() not in AUDIO_EXTENSIONS:
+            raise ValueError("Music must be MP3, WAV, M4A, AAC, FLAC, OGG or Opus")
 
     @property
     def dimensions(self):
@@ -151,15 +162,63 @@ def detect_capabilities(ffmpeg_path="", cancel=None):
                 pipe.close()
 
 
+def _audio_source(audio_path, destination):
+    audio = Path(audio_path).resolve()
+    if not audio.is_file():
+        raise ValueError(f"Music file does not exist: {audio}")
+    if audio == destination:
+        raise ValueError("Video output cannot overwrite the music file")
+    return audio
+
+
+def probe_audio(ffmpeg_path, audio_path, cancel):
+    """Decode the first half second of the first audio stream; ValueError if unreadable.
+
+    A bad music file is a user input error, so it must not look like an encoder
+    failure that would trigger Auto's CPU retry.
+    """
+    executable = _resolve_ffmpeg(ffmpeg_path)
+    process = subprocess.Popen([executable, "-hide_banner", "-nostdin", "-v", "error",
+        "-i", str(audio_path), "-map", "0:a:0", "-t", "0.5", "-f", "null", "-"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        **_subprocess_options())
+    deadline = time.monotonic() + _PROBE_SECONDS
+    try:
+        while True:
+            _check_cancel(cancel)
+            if time.monotonic() > deadline:
+                raise ValueError("Reading the music file timed out")
+            try:
+                _, error = process.communicate(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode:
+            detail = error.decode("utf-8", "replace").strip()[-1000:]
+            raise ValueError(f"Cannot read an audio stream from {Path(audio_path).name}: {detail}")
+    finally:
+        _stop_process(process)
+        if process.stderr:
+            process.stderr.close()
+
+
+ENCODERS = {
+    "h264": {"nvenc": "h264_nvenc", "amf": "h264_amf", "cpu": "libx264"},
+    "h265": {"nvenc": "hevc_nvenc", "amf": "hevc_amf", "cpu": "libx265"},
+}
+
+
+def is_hardware_encoder(encoder):
+    return encoder.endswith(("_nvenc", "_amf"))
+
+
 def _encoder_candidates(settings, capabilities):
-    cpu, gpu = ("libx264", "h264_nvenc") if settings.codec == "h264" else ("libx265", "hevc_nvenc")
+    """Auto tries NVIDIA, then AMD, then CPU; FFmpeg advertising an encoder does
+    not mean this machine has that GPU, so failures fall through at render time."""
+    names = ENCODERS[settings.codec]
     advertised = set(capabilities.encoders)
-    if settings.hardware == "cpu":
-        candidates = [cpu] if cpu in advertised else []
-    elif settings.hardware == "nvenc":
-        candidates = [gpu] if gpu in advertised else []
-    else:
-        candidates = [name for name in (gpu, cpu) if name in advertised]
+    order = ("nvenc", "amf", "cpu") if settings.hardware == "auto" else (settings.hardware,)
+    candidates = [names[kind] for kind in order if names[kind] in advertised]
     if not candidates:
         raise FFmpegError(f"This FFmpeg build has no requested {settings.codec}/{settings.hardware} encoder")
     return candidates
@@ -171,8 +230,13 @@ def _command(executable, output, settings, encoder, frame_count):
         "-progress", "pipe:1", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
         "-video_size", f"{width}x{height}", "-framerate", str(settings.fps),
         "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "pc",
-        "-i", "pipe:0", "-an", "-vf",
-        "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p",
+        "-i", "pipe:0"]
+    duration = frame_count / settings.fps
+    if settings.audio_path:
+        command += ["-i", settings.audio_path, "-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        command += ["-an"]
+    command += ["-vf", "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p",
         "-c:v", encoder]
     if encoder.endswith("_nvenc"):
         command += ["-preset", "p4"]
@@ -181,12 +245,24 @@ def _command(executable, output, settings, encoder, frame_count):
             command += ["-rc", "constqp", "-qp", "0"]
         else:
             command += ["-rc", "vbr", "-cq", str(settings.quality), "-b:v", "0"]
+    elif encoder.endswith("_amf"):
+        # Constant QP at the requested quality; AMF has no CRF equivalent.
+        qp = str(settings.quality)
+        command += ["-quality", "quality", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp]
+        if encoder == "h264_amf":
+            command += ["-qp_b", qp]
     else:
         command += ["-preset", "medium", "-crf", str(settings.quality), "-threads", "4"]
         if encoder == "libx265":
             command += ["-x265-params", "pools=4:frame-threads=2:log-level=error"]
     if settings.codec == "h265":
         command += ["-tag:v", "hvc1"]
+    if settings.audio_path:
+        fade = min(AUDIO_FADE_SECONDS, duration)
+        # apad fills short music with silence; -t ends long music with the video.
+        command += ["-c:a", "aac", "-b:a", AUDIO_BITRATE,
+            "-af", f"apad,afade=t=out:st={max(0.0, duration - fade):.6f}:d={fade:.6f}",
+            "-t", f"{duration:.6f}"]
     command += ["-pix_fmt", "yuv420p", "-color_primaries", "bt709",
         "-color_trc", "iec61966-2-1", "-colorspace", "bt709", "-color_range", "tv",
         "-fps_mode", "passthrough", "-frames:v", str(frame_count),
@@ -367,7 +443,7 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
                  cancel: Event, progress=lambda *args: None, raw_settings=None):
     """Render every source frame, publishing only a complete new MP4.
 
-    Auto tries advertised NVENC first and retries CPU from frame 1 on a process
+    Auto tries advertised NVENC, then AMF, then CPU, restarting from frame 1 on a process
     failure. Source/decode failures and cancellation never trigger a retry.
     Output is 8-bit YUV420 with BT.709 primaries/matrix and preserved sRGB transfer.
     FFmpeg writes only an owned temporary file; caller destinations are not passed
@@ -394,6 +470,11 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
     progress(0, len(sources), "Detecting FFmpeg encoders")
     capabilities = detect_capabilities(settings.ffmpeg_path, cancel)
     candidates = _encoder_candidates(settings, capabilities)
+    if settings.audio_path:
+        audio = _audio_source(settings.audio_path, destination)
+        progress(0, len(sources), "Checking music file")
+        probe_audio(capabilities.ffmpeg_path, audio, cancel)
+        settings = VideoSettings.from_dict({**settings.to_dict(), "audio_path": str(audio)})
     descriptor, name = tempfile.mkstemp(prefix=".astrolapse-video-", suffix=".mp4", dir=destination.parent)
     os.close(descriptor)
     temporary = Path(name).resolve()
@@ -411,11 +492,12 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
             except FFmpegError as error:
                 log.warning("Video attempt failed: %s", error)
                 _check_cancel(cancel)
-                if settings.hardware != "auto" or not encoder.endswith("_nvenc") or attempt + 1 == len(candidates):
+                if (settings.hardware != "auto" or not is_hardware_encoder(encoder) or
+                        attempt + 1 == len(candidates)):
                     raise
-                warning = f"NVENC failed; falling back to CPU: {error}"
-                warnings.append(warning)
-                progress(0, len(sources), "NVENC unavailable; restarting with CPU")
+                following = candidates[attempt + 1]
+                warnings.append(f"{encoder} failed; falling back to {following}: {error}")
+                progress(0, len(sources), f"{encoder} unavailable; restarting with {following}")
         _check_cancel(cancel)
         if not validated.matches_sources(sources, raw_settings):
             raise ValueError("Source files changed during render; analyze again")

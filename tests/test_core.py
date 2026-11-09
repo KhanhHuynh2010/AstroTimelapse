@@ -53,7 +53,8 @@ def test_16bit_tiff(tmp_path, rgb):
     tifffile.imwrite(path, data, photometric="rgb" if rgb else "minisblack")
     preview = load_preview(path, (20, 20))
     assert preview.size == (20, 12)
-    assert preview.getpixel((0, 0)) == (127, 127, 127)
+    # 32768 / 257 = 127.5: round to nearest, as every other 16-to-8-bit path does.
+    assert preview.getpixel((0, 0)) == (128, 128, 128)
     sequence = scan(tmp_path, PreviewCache(tmp_path / "cache"), Event())
     assert sequence.sizes == [(50, 30)]
     assert not sequence.warnings

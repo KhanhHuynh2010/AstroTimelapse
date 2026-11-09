@@ -193,7 +193,7 @@ def export_sequence(paths, analysis, deflicker_settings, output_folder, export_s
         manifest_name = "manifest.json"
         manifest = {"schema_version": 1, "application_version": __version__,
                     "deflicker": correction_settings.to_dict(), "export": settings.to_dict(),
-                    "color_assumption": "Untagged source pixels are assumed sRGB",
+                    "color_assumption": "Untagged sources are assumed sRGB; embedded profiles must be sRGB and are retained",
                     "metadata_policy": "JPEG retains normalized EXIF; TIFF retains safe text tags only",
                     "frames": records}
         if any(is_raw(source) for source in sources):

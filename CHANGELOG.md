@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased — Phase 6a (2026-11-08)
+
+- Add AMD AMF hardware encoding (h264_amf/hevc_amf, constant QP) as an Encoder
+  choice; Auto now tries NVENC, then AMF, then CPU, reporting each fallback.
+- Accept embedded ICC profiles that are measurably sRGB (4096-colour grid through
+  the profile to built-in sRGB: at most 2/255, mean at most 0.1/255), such as the
+  sRGB IEC61966-2.1 profile written by Lightroom Classic and Photoshop; keep it in
+  exported JPEG/TIFF. Adobe RGB, P3, ProPhoto, linear, grayscale, monitor and
+  unreadable profiles are still rejected, now already at analysis with a reason.
+- Explain when Windows Smart App Control blocks the unsigned rawpy/LibRaw files:
+  a warning at import and the reason in the export/render error dialog. Real
+  rawpy tests skip with the reason instead of erroring.
+- Exposure correction uses a per-code-value lookup table built with the
+  reference formula: bit-identical output (tested for 8/16-bit, both byte
+  orders) and 2.08 s -> 0.09 s per 12 MP ARW frame, speeding export and render.
+- Video frame rate is any integer from 1 to 120 FPS (was 24/25/30/60). A Speed
+  control next to Play changes it directly, also while playing (playback and
+  music re-time from the frame on screen); the frame label shows the frame's
+  video time and the total length at that speed.
+- Export Images and Render Video are enabled as soon as a sequence is loaded;
+  without an analysis they run Analyze first and then open their dialog.
+- Add Play/Pause (Space) sequence playback at the video frame rate from cached
+  previews, decoded ahead on background threads and paced by the clock (late
+  frames dropped, early frames held). Corrected playback maps 8-bit previews
+  through a lookup table identical to the export exposure formula.
+- Add Import Music (toolbar and Render Video dialog). Music plays during
+  playback when QtMultimedia is available and is muxed into rendered MP4 as AAC
+  192 kb/s, trimmed to the video length with a 2 s fade-out or padded with
+  silence. Unreadable music fails before encoding without an NVENC/CPU retry.
+- Browse RAW sequences from the camera-embedded JPEG preview and read RAW
+  dimensions without demosaicing; fall back to full development when absent.
+  The original-preview caption states that it is the camera rendering.
+- Read per-frame ISO, shutter, aperture, capture time and interval from EXIF
+  (TIFF-structured RAW, TIFF, JPEG/PNG) and show them in a new Frames table
+  alongside measured/target luminance and correction EV; rows navigate.
+- Analyze RAW from half-size LibRaw output using the export colour pipeline
+  (measured offset vs full decode about +0.002 EV, constant across frames).
+- Brightness metric version 2 excludes black (below 2^-12 linear) and clipped
+  pixels; version 1 depended on the pure-black pixel count. Saved version-1
+  analyses still load but are discarded with a warning and must be re-analyzed.
+- Fix 16-bit TIFF previews: bounded memory, round-to-nearest, MinIsWhite.
+- Fix green RAW development: the default white balance is now the camera's
+  as-shot white balance read from the first readable RAW at import and locked
+  for every frame (no colour flicker from in-camera auto white balance). The
+  RAW settings dialog offers As shot or Custom gains. 0.5 projects keep their
+  explicit gains and fingerprints; a warning is shown if as-shot WB is unreadable.
+- Measured on 175 Sony ILCE-7SM2 ARW files: import 189 s -> 10 s, analysis
+  136 s -> 29.5 s. This does not establish support for other cameras.
+
 ## 0.5.0 — 2026-11-08
 
 - Add optional rawpy/LibRaw and explicit RawTherapee CLI RAW development with

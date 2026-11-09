@@ -38,7 +38,11 @@ def fake_decoder(monkeypatch, calls, gate=None):
     import astrolapse.core.luminance_analyzer as analyzer
     import astrolapse.core.deflicker_engine as deflicker
 
-    def decode(path, settings=None, cancel=None):
+    import astrolapse.core.sequence_manager as sequences
+    # The decoder is mocked, so real rawpy availability must not matter.
+    monkeypatch.setattr(sequences, "rawpy_unavailable_reason", lambda: None)
+
+    def decode(path, settings=None, cancel=None, half_size=False):
         settings = settings or RawSettings()
         calls.append((str(path), settings, get_ident()))
         if gate:
@@ -63,7 +67,7 @@ def raw_source(tmp_path):
 
 
 def test_raw_settings_dialog_fields_and_explicit_backend(app):
-    settings = RawSettings(white_balance=(2.0, 1.0, 1.5, 1.0))
+    settings = RawSettings(white_balance=(2.0, 1.0, 1.5, 1.0), white_balance_source="custom")
     dialog = RawSettingsDialog(settings)
     assert dialog.settings() == settings
     assert dialog.gains_widget.isEnabled()
@@ -79,7 +83,7 @@ def test_raw_import_analysis_settings_rescan_and_project_restore(app, tmp_path, 
     calls = []
     fake_decoder(monkeypatch, calls)
     source = raw_source(tmp_path)
-    settings = RawSettings(white_balance=(2.0, 1.0, 1.5, 1.0))
+    settings = RawSettings(white_balance=(2.0, 1.0, 1.5, 1.0), white_balance_source="custom")
     window = MainWindow(tmp_path / "cache")
     window.show()
     window.apply_raw_settings(settings)
@@ -99,7 +103,7 @@ def test_raw_import_analysis_settings_rescan_and_project_restore(app, tmp_path, 
     project = tmp_path / "raw.astrolapse"
     window.project_path = project
     assert window.save()
-    changed = RawSettings(white_balance=(3.0, 1.0, 1.5, 1.0))
+    changed = RawSettings(white_balance=(3.0, 1.0, 1.5, 1.0), white_balance_source="custom")
     window.apply_raw_settings(changed)
     wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
     assert window.sequence.analysis is None
@@ -129,7 +133,7 @@ def test_cancel_raw_settings_rescan_retains_previous_session(app, tmp_path, monk
     entered, release = Event(), Event()
     fake_decoder(monkeypatch, calls, (entered, release))
     try:
-        window.apply_raw_settings(RawSettings(white_balance=(4.0, 1.0, 1.0, 1.0)))
+        window.apply_raw_settings(RawSettings(white_balance=(4.0, 1.0, 1.0, 1.0), white_balance_source="custom"))
         wait_until(app, entered.is_set)
         assert not window.raw_action.isEnabled()
         window.cancel_import()
@@ -153,7 +157,7 @@ def test_raw_settings_keep_nonraw_analysis(app, tmp_path):
     window.start_analysis()
     wait_until(app, lambda: window.analysis_worker is None and window.preview_worker is None)
     previous = window.sequence.analysis
-    settings = RawSettings(white_balance=(2.0, 1.0, 2.0, 1.0))
+    settings = RawSettings(white_balance=(2.0, 1.0, 2.0, 1.0), white_balance_source="custom")
     window.apply_raw_settings(settings)
     assert window.sequence.analysis is previous
     assert window.sequence.raw_settings == settings and window.dirty
@@ -165,7 +169,7 @@ def test_raw_export_and_video_workers_forward_fixed_settings(app, tmp_path, monk
     calls = []
     fake_decoder(monkeypatch, calls)
     window = MainWindow(tmp_path / "cache")
-    settings = RawSettings(white_balance=(2.5, 1.0, 1.5, 1.0))
+    settings = RawSettings(white_balance=(2.5, 1.0, 1.5, 1.0), white_balance_source="custom")
     window.start_import(raw_source(tmp_path), raw_settings=settings)
     wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
     window.start_analysis()

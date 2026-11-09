@@ -23,6 +23,12 @@ class RawSettingsDialog(QDialog):
         self.backend.addItem("External RawTherapee (explicit fallback)", "rawtherapee")
         self.backend.setCurrentIndex(self.backend.findData(settings.backend))
         form.addRow("Decoder", self.backend)
+        self.initial = settings
+        self.wb_source = QComboBox()
+        self.wb_source.addItem("As shot (camera WB of first frame, locked)", "first_frame")
+        self.wb_source.addItem("Custom gains", "custom")
+        self.wb_source.setCurrentIndex(self.wb_source.findData(settings.white_balance_source))
+        form.addRow("White balance", self.wb_source)
         self.gains_widget = QWidget()
         gains = QFormLayout(self.gains_widget)
         gains.setContentsMargins(0, 0, 0, 0)
@@ -35,9 +41,10 @@ class RawSettingsDialog(QDialog):
             self.white_balance.append(control)
             gains.addRow(name, control)
         form.addRow("Fixed rawpy gains", self.gains_widget)
-        self.gain_note = QLabel("Channel order is R, G, B, G2. Unit gains (1,1,1,1) are not calibrated "
-            "or camera as-shot white balance. Set gains appropriate to your sequence. "
-            "Automatic white balance and automatic brightness are disabled.")
+        self.gain_note = QLabel("Channel order is R, G, B, G2. As shot reads the camera white balance of "
+            "the first RAW at import and applies it to every frame, avoiding colour flicker from "
+            "in-camera auto white balance. Custom gains start from the locked as-shot values. "
+            "Unit gains (1,1,1,1) are not calibrated: raw sensor balance looks green.")
         self.gain_note.setWordWrap(True)
         form.addRow(self.gain_note)
         self.rawtherapee_path = QLineEdit(settings.rawtherapee_path)
@@ -69,11 +76,13 @@ class RawSettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.backend.currentIndexChanged.connect(self.update_controls)
+        self.wb_source.currentIndexChanged.connect(self.update_controls)
         self.update_controls()
 
     def update_controls(self):
         rawpy = self.backend.currentData() == "rawpy"
-        self.gains_widget.setEnabled(rawpy)
+        self.wb_source.setEnabled(rawpy)
+        self.gains_widget.setEnabled(rawpy and self.wb_source.currentData() == "custom")
         self.gain_note.setEnabled(rawpy)
         for control in (self.rawtherapee_path, self.executable_browse, self.pp3_path,
                         self.profile_browse, self.profile_note):
@@ -92,9 +101,17 @@ class RawSettingsDialog(QDialog):
             self.pp3_path.setText(filename)
 
     def settings(self):
-        return RawSettings(backend=self.backend.currentData(),
-            rawtherapee_path=self.rawtherapee_path.text().strip(), pp3_path=self.pp3_path.text().strip(),
-            white_balance=tuple(control.value() for control in self.white_balance))
+        common = {"backend": self.backend.currentData(),
+                  "rawtherapee_path": self.rawtherapee_path.text().strip(),
+                  "pp3_path": self.pp3_path.text().strip()}
+        if self.wb_source.currentData() == "custom":
+            return RawSettings(**common, white_balance=tuple(control.value() for control in self.white_balance),
+                               white_balance_source="custom")
+        # Keep already locked gains so confirming unchanged settings does not rescan.
+        locked = self.initial.white_balance_source == "first_frame"
+        return RawSettings(**common, white_balance_source="first_frame",
+            white_balance=self.initial.white_balance if locked else (1.0, 1.0, 1.0, 1.0),
+            white_balance_reference=self.initial.white_balance_reference if locked else "")
 
     def accept(self):
         try:
