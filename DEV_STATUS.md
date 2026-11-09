@@ -52,6 +52,17 @@ integration tests pass; user's 206-frame 4096x2731 JPEG sequence at 4K/20 FPS:
 h264_amf 80.3 s, libx264 95.7 s (frame preparation is now the bottleneck);
 analysis 33.8 s. Automated: 216 passed, 4 skipped.
 
+Performance (2026-11-09): parallel frame preparation for render and parallel,
+DCT-draft JPEG analysis (metric v3). Same 206-frame sequence, same machine and
+script, before -> after: analysis 37.9 s -> 8.3 s; 4K/20 FPS h264_amf
+87.3 s -> 29.6 s; libx264 101.4 s -> 57.4 s (this run's baseline was slower
+than the earlier 33.8/80.3/95.7 s measurement). Rendered MP4s are
+byte-identical to the old code for the same analysis (MD5, AMF and CPU);
+outputs decode fully with 206 frames. Draft analysis vs full decode: |dEV| max
+0.0058, mean 0.0031; corrections differ by <= 0.0017 EV. Parallel RAW
+analysis/render (2 workers) is not yet verified on real RAW (rawpy blocked here). Automated: 227
+passed, 4 skipped.
+
 Next: Phase 6b XMP keyframes for Lightroom Classic, 6c exposure-ramp (Holy Grail)
 compensation from EXIF, 6d second-pass visual deflicker.
 

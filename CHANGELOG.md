@@ -2,6 +2,20 @@
 
 ## Unreleased — Phase 6a (2026-11-08)
 
+- Video rendering prepares frames on a 4-worker pool (2 for RAW) while one
+  writer still feeds FFmpeg strictly in frame order, with at most workers + 2
+  frames in memory. Cancellation, source-change checks, stall detection,
+  source-error vs FFmpeg-failure classification and teardown are unchanged.
+  Output is byte-identical: with the same analysis, the 206-frame 4096x2731
+  JPEG sequence at 4K/20 FPS gives the same MP4 MD5 as before; h264_amf
+  87.3 s -> 29.6 s, libx264 101.4 s -> 57.4 s.
+- Luminance analysis runs 4 frames in parallel (2 for RAW; results and progress
+  stay in frame order) and decodes JPEGs at a reduced libjpeg DCT scale that
+  still leaves at least 2 pixels per grid sample on each axis: same sequence
+  37.9 s -> 8.3 s. Brightness changes by |dEV| max 0.0058 / mean 0.0031 (nearly
+  constant offset; resulting deflicker corrections differ by at most 0.0017 EV),
+  so the metric version is now 3 and saved v1/v2 analyses are re-analyzed.
+
 - Add AMD AMF hardware encoding (h264_amf/hevc_amf, constant QP) as an Encoder
   choice; Auto now tries NVENC, then AMF, then CPU, reporting each fallback.
 - Accept embedded ICC profiles that are measurably sRGB (4096-colour grid through

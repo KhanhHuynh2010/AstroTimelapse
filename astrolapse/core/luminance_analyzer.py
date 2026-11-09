@@ -1,6 +1,9 @@
 """Bounded source sampling and robust linear-light luminance analysis (no Qt)."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 import logging
+import os
 from pathlib import Path
 from threading import Event
 
@@ -19,8 +22,19 @@ EPSILON = 1e-10
 BLACK_FLOOR = 2.0 ** -12
 CLIP_LEVEL = 0.99
 # Version 1 measured every pixel with a 1e-10 floor, which made brightness
-# depend on how many pixels were pure black. Older analyses must be redone.
-METRIC_VERSION = 2
+# depend on how many pixels were pure black. Version 2 sampled fully decoded
+# JPEGs; version 3 samples JPEGs decoded at a reduced DCT scale (on a real
+# 206-frame 4096x2731 sequence: |dEV| max 0.006, mean 0.003, nearly a constant
+# offset). Older analyses load but must be redone before correction.
+METRIC_VERSION = 3
+SUPPORTED_METRIC_VERSIONS = (1, 2, METRIC_VERSION)
+# Reduced-scale JPEG decoding keeps at least this many source pixels per grid
+# sample on each axis (see _draft).
+DRAFT_OVERSAMPLE = 2
+# Frames analyzed concurrently: Pillow/libjpeg, tifffile and NumPy release the
+# GIL for most of the work. RAW decodes are larger, so fewer run at once.
+ANALYSIS_WORKERS = 4
+RAW_ANALYSIS_WORKERS = 2
 log = logging.getLogger(__name__)
 
 
@@ -45,6 +59,18 @@ def _sample(data, max_side):
     ys = ((np.arange(min(height, max_side)) + 0.5) * height / min(height, max_side)).astype(int)
     xs = ((np.arange(min(width, max_side)) + 0.5) * width / min(width, max_side)).astype(int)
     return data[ys[:, None], xs]
+
+
+def _draft(image, max_side):
+    """Let libjpeg decode at a reduced DCT scale (1/2, 1/4 or 1/8) when allowed.
+
+    The decoded raster keeps at least DRAFT_OVERSAMPLE pixels per sample on
+    each axis, so every grid sample is an average of nearby pixels rather
+    than a single point; Pillow never upscales and ignores this for non-JPEG.
+    """
+    width, height = image.size
+    image.draft(image.mode, (min(width, DRAFT_OVERSAMPLE * min(width, max_side)),
+                             min(height, DRAFT_OVERSAMPLE * min(height, max_side))))
 
 
 def load_luminance(path: Path, max_side=512, raw_settings=None, cancel=None):
@@ -83,6 +109,7 @@ def load_luminance(path: Path, max_side=512, raw_settings=None, cancel=None):
             if image.mode not in {"RGB", "L", "1", "P"} or "transparency" in image.info:
                 raise ValueError("Analysis requires opaque 8-bit RGB/grayscale JPEG or PNG")
             check_pillow_image(image)
+            _draft(image, max_side)
             data = _sample(np.asarray(image.convert("RGB")), max_side).astype(np.float64) / 255
     linear = srgb_to_linear(data)
     if linear.ndim == 2:
@@ -200,7 +227,7 @@ class Analysis:
     @classmethod
     def from_dict(cls, data, count):
         try:
-            if data["version"] not in (1, METRIC_VERSION):
+            if data["version"] not in SUPPORTED_METRIC_VERSIONS:
                 raise ValueError("Unsupported analysis version")
             validate_window(data["window"])
             raw_key = data.get("raw_settings_key")
@@ -232,30 +259,61 @@ class Analysis:
             raise ValueError("Invalid saved analysis") from error
 
 
+def _analyze_frame(path, settings, cancel):
+    """Return (signature, statistics); per-frame failures become error entries."""
+    if cancel.is_set():
+        raise Cancelled()
+    signature = source_signature(path)
+    try:
+        luminance = (load_luminance(path, raw_settings=settings, cancel=cancel) if is_raw(path)
+                     else load_luminance(path))
+        frame = measure_luminance(luminance)
+        if signature != source_signature(path):
+            raise ValueError("Source changed during analysis; analyze again")
+        return signature, frame
+    except Cancelled:
+        raise
+    except Exception as error:
+        log.warning("Cannot analyze %s", path, exc_info=True)
+        return signature, FrameStatistics(error=str(error))
+
+
 def analyze_sequence(paths, cancel: Event, progress=lambda *args: None, window=21, raw_settings=None):
+    """Analyze frames concurrently; results and progress callbacks stay in frame order.
+
+    Progress is reported from the calling thread. A bounded number of frames is
+    submitted ahead, and every worker has finished before this returns or raises.
+    """
     validate_window(window)
     settings = raw_settings or RawSettings()
-    raw_key = settings.cache_key() if any(is_raw(path) for path in paths) else None
+    sources = [Path(source) for source in paths]
+    raw_key = settings.cache_key() if any(is_raw(path) for path in sources) else None
+    limit = RAW_ANALYSIS_WORKERS if raw_key is not None else ANALYSIS_WORKERS
+    workers = max(1, min(limit, os.cpu_count() or 1, len(sources)))
     frames, signatures = [], []
-    for index, source in enumerate(paths):
-        if cancel.is_set():
-            raise Cancelled()
-        path = Path(source)
-        signature = source_signature(path)
-        signatures.append(signature)
-        try:
-            luminance = (load_luminance(path, raw_settings=settings, cancel=cancel) if is_raw(path)
-                         else load_luminance(path))
-            frame = measure_luminance(luminance)
-            if signature != source_signature(path):
-                raise ValueError("Source changed during analysis; analyze again")
+    pending = deque()
+    submitted = 0
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="AstroLapse analysis")
+    try:
+        for index, path in enumerate(sources):
+            if cancel.is_set():
+                raise Cancelled()
+            while submitted < len(sources) and len(pending) < 2 * workers:
+                pending.append(pool.submit(_analyze_frame, sources[submitted], settings, cancel))
+                submitted += 1
+            future = pending.popleft()
+            while not future.done():
+                if cancel.is_set():
+                    raise Cancelled()
+                wait((future,), timeout=0.05)
+            signature, frame = future.result()
+            signatures.append(signature)
             frames.append(frame)
-        except Cancelled:
-            raise
-        except Exception as error:
-            log.warning("Cannot analyze %s", path, exc_info=True)
-            frames.append(FrameStatistics(error=str(error)))
-        progress(index + 1, len(paths), path.name)
+            progress(index + 1, len(sources), path.name)
+    finally:
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True)
     if cancel.is_set():
         raise Cancelled()
     target = smooth_brightness([frame.brightness for frame in frames], window)
