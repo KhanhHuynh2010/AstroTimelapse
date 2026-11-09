@@ -1,5 +1,6 @@
 """Bounded, cancellable FFmpeg video rendering with transactional publication."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 import logging
 import math
@@ -313,12 +314,28 @@ def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None):
     return canvas.tobytes()
 
 
+# Parallel frame preparation: Pillow/NumPy release the GIL in JPEG decode,
+# LUT indexing and LANCZOS resampling. RAW frames are far larger in memory
+# (16-bit full resolution), so fewer are prepared at once.
+_PREPARE_WORKERS = 4
+_RAW_PREPARE_WORKERS = 2
+
+
+def _prepare_limits(sources):
+    """Return (pool workers, frames submitted ahead of the writer, including the next one)."""
+    limit = _RAW_PREPARE_WORKERS if any(is_raw(source) for source in sources) else _PREPARE_WORKERS
+    workers = max(1, min(limit, (os.cpu_count() or 2) - 1, len(sources)))
+    return workers, workers + 2
+
+
 def _run_attempt(executable, output, settings, encoder, sources, signatures, corrections,
                  cancel, progress, raw_settings=None):
     """Supervise the child while one bounded writer and two readers handle pipes.
 
-    Killing the child unblocks a writer in pipe.write. Source decode itself is
-    not interruptible, so teardown joins it before returning to avoid live workers.
+    The writer feeds frames strictly in order while a small pool prepares the
+    next few frames in parallel (bounded RAM). Killing the child unblocks a
+    writer in pipe.write. Source decode itself is not interruptible, so teardown
+    joins the pool and threads before returning to avoid live workers.
     """
     process = subprocess.Popen(_command(executable, output, settings, encoder, len(sources)),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -334,23 +351,46 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
         except Full:
             pass
 
+    def prepare(index):
+        # Runs on a pool worker; exceptions surface in frame order via the future.
+        if stop.is_set() or cancel.is_set():
+            return None
+        source = sources[index]
+        if source_signature(source) != signatures[index]:
+            raise ValueError(f"Source changed before render: {source.name}; analyze again")
+        frame = (_prepare_frame(source, corrections[index], settings.dimensions, settings.fit,
+                                raw_settings=raw_settings, cancel=cancel) if is_raw(source) else
+                 _prepare_frame(source, corrections[index], settings.dimensions, settings.fit))
+        if source_signature(source) != signatures[index]:
+            raise ValueError(f"Source changed during render: {source.name}; analyze again")
+        return frame
+
     def write_frames():
+        workers, in_flight = _prepare_limits(sources)
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="AstroLapse video frame")
+        pending = deque()
+        submitted = 0
         try:
-            for index, source in enumerate(sources):
+            for index in range(len(sources)):
                 if stop.is_set() or cancel.is_set():
                     break
+                # Frames are prepared ahead in parallel but always consumed in
+                # order. While a frame is written, in_flight - 1 later frames
+                # are queued, being prepared or waiting, which bounds RAM.
+                while submitted < len(sources) and len(pending) < in_flight:
+                    pending.append(pool.submit(prepare, submitted))
+                    submitted += 1
                 preparing[0] = True
                 notice(f"Preparing frame {index + 1}/{len(sources)} via {encoder}")
-                if source_signature(source) != signatures[index]:
-                    raise ValueError(f"Source changed before render: {source.name}; analyze again")
-                frame = (_prepare_frame(source, corrections[index], settings.dimensions, settings.fit,
-                                        raw_settings=raw_settings, cancel=cancel) if is_raw(source) else
-                         _prepare_frame(source, corrections[index], settings.dimensions, settings.fit))
-                if source_signature(source) != signatures[index]:
-                    raise ValueError(f"Source changed during render: {source.name}; analyze again")
+                future = pending.popleft()
+                while not future.done() and not (stop.is_set() or cancel.is_set()):
+                    wait((future,), timeout=0.05)
+                if not future.done():
+                    break
+                frame = future.result()
                 activity[0] = time.monotonic()
                 preparing[0] = False
-                if stop.is_set() or cancel.is_set():
+                if frame is None or stop.is_set() or cancel.is_set():
                     break
                 # Raw FileIO may perform a short write; feed every byte in order.
                 view = memoryview(frame)
@@ -375,6 +415,11 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
             errors.append(error)
         finally:
             preparing[0] = False
+            # Queued frames are dropped; running decodes are not interruptible,
+            # so wait for them: no pool worker outlives this attempt.
+            for future in pending:
+                future.cancel()
+            pool.shutdown(wait=True)
             try:
                 process.stdin.close()
             except OSError:

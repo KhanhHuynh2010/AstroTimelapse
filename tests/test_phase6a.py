@@ -47,16 +47,18 @@ def test_brightness_excludes_clipping_and_handles_empty_signal():
     assert white.clipped_fraction == 1 and white.brightness == pytest.approx(1)
 
 
-def test_version_1_analysis_loads_but_never_matches_sources(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_older_metric_analysis_loads_but_never_matches_sources(tmp_path, version):
     path = tmp_path / "a.jpg"
     Image.new("RGB", (8, 8), (90, 90, 90)).save(path)
     current = analyze_sequence([path], Event())
+    assert METRIC_VERSION == 3
     assert current.metric_version == METRIC_VERSION and current.matches_sources([path])
     data = current.to_dict()
     assert data["version"] == METRIC_VERSION
-    data["version"] = 1
+    data["version"] = version
     old = Analysis.from_dict(data, 1)
-    assert old.metric_version == 1 and not old.matches_sources([path])
+    assert old.metric_version == version and not old.matches_sources([path])
 
 
 def test_jpeg_metadata_intervals_and_formatting(tmp_path):
