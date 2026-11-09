@@ -49,6 +49,12 @@ def main():
                "--workpath", str(root / "build" / "pyinstaller"),
                "--specpath", str(root / "build" / "spec"),
                "--collect-all", "imagecodecs"]
+    resources = root / "astrolapse" / "resources"
+    if resources.is_dir() and any(resources.iterdir()):
+        # Bundle icon/resources; the .ico also becomes the executable's icon.
+        command += ["--add-data", f"{resources}{os.pathsep}astrolapse/resources"]
+        if (resources / "app.ico").is_file():
+            command += ["--icon", str(resources / "app.ico")]
     raw_available = args.with_raw and util.find_spec("rawpy") is not None
     if args.with_raw and not raw_available:
         parser.error("--with-raw requires the optional requirements-raw.txt dependency")

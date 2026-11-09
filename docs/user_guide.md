@@ -186,3 +186,21 @@ Control blocks the optional RAW decoder (the import warnings say so).
 
 Images must be sRGB. Exports in Adobe RGB, ProPhoto RGB or Display P3 are
 rejected with the profile name; export them again as sRGB.
+
+## Music tab (soundtrack)
+
+Open the **Music** tab under the preview after importing music:
+
+- The waveform shows the whole song. The highlighted region is the part heard in
+  the video; it is as long as the video at the current Speed.
+- **Drag the region** (or click the waveform) to choose where the music starts,
+  for example to skip a slow intro. Play uses the same start point.
+- **Fade in / Fade out** set the fade lengths in seconds (0 turns a fade off).
+  The yellow line shows the volume. Render Video applies exactly these settings.
+- **Remove** deletes the music from the project (the file is not touched).
+
+## Application icon
+
+Put `app.ico` (recommended, with sizes 16–256 px) or a square `app.png` (512 px or
+larger) in `astrolapse/resources/`, then restart AstroLapse.
+

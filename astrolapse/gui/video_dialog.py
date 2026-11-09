@@ -43,6 +43,7 @@ class VideoRenderDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Render timelapse video")
         self.resize(650, 540)
+        self.initial = settings
         self.detection_worker = None
         layout = QVBoxLayout(self)
         note = QLabel("Render every analyzed frame into a new MP4. Existing files are never overwritten. "
@@ -183,10 +184,14 @@ class VideoRenderDialog(QDialog):
         self.detect_button.setText("Detect Encoders")
 
     def settings(self):
+        audio_path = self.audio_path.text().strip()
+        # Start/fades are edited in the Music tab; a different song starts at 0.
+        same_song = audio_path == self.initial.audio_path
         return VideoSettings(resolution=self.resolution.currentData(), fps=self.fps.value(),
             codec=self.codec.currentData(), hardware=self.hardware.currentData(),
             quality=self.quality.value(), fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip(),
-            audio_path=self.audio_path.text().strip())
+            audio_path=audio_path, audio_start=self.initial.audio_start if same_song else 0.0,
+            audio_fade_in=self.initial.audio_fade_in, audio_fade_out=self.initial.audio_fade_out)
 
     def destination(self):
         return Path(self.output.text().strip())

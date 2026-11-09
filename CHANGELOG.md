@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — soundtrack editor and app icon (2026-11-09)
+
+- Music tab with the song's waveform (FFmpeg-decoded peaks) and a highlighted
+  region the length of the video: drag it, or click the waveform, to choose
+  where the music starts (trims the intro). Adjustable fade in and fade out
+  (0–30 s; defaults 0 and 2 s keep earlier renders unchanged), drawn as a
+  volume envelope; a playhead follows the current frame.
+- Rendering seeks the music (-ss) and applies the fades with FFmpeg afade;
+  playback preview starts at the same point and applies the same linear fade.
+  Saved in projects; older projects load with the previous behaviour.
+- Optional application icon from astrolapse/resources/app.ico or app.png, with
+  a Windows AppUserModelID so the taskbar shows it; the build script bundles it
+  and uses app.ico as the executable icon.
+
 ## Unreleased — Phase 6a (2026-11-08)
 
 - Add AMD AMF hardware encoding (h264_amf/hevc_amf, constant QP) as an Encoder

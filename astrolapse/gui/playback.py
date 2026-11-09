@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QImage
 
 from astrolapse.core.deflicker_engine import exposure_lut_8bit
+from astrolapse.export.music import fade_gain
 
 log = logging.getLogger(__name__)
 _QUEUE_FRAMES = 12
@@ -128,6 +129,10 @@ class MusicPlayer:
         self.player.setPosition(int(seconds * 1000))
         self.player.play()
 
+    def set_volume(self, gain):
+        if self.player:
+            self.output.setVolume(gain)
+
     def stop(self):
         if self.player:
             self.player.stop()
@@ -153,16 +158,21 @@ class Playback(QObject):
     def playing(self):
         return self.loader is not None
 
-    def start(self, preview_path, count, start, fps, size, corrections=None, audio_path=""):
+    def start(self, preview_path, count, start, fps, size, corrections=None, audio_path="",
+              audio_start=0.0, fade_in=0.0, fade_out=0.0):
+        """Music plays from audio_start + video time, with the render's fade envelope."""
         self.stop(emit=False)
         self.fps, self.count, self.start_index = fps, count, start
         self.last_index, self.dropped, self.pending = start, 0, None
+        self.audio_start, self.fade_in, self.fade_out = audio_start, fade_in, fade_out
         self.loader = FrameLoader(preview_path, count, start, size, corrections)
         self.loader.start()
+        self.audio = bool(audio_path)
         if audio_path:
             if self.music is None:
                 self.music = MusicPlayer()
-            self.music.play(audio_path, start / fps)
+            self._apply_volume(start / fps)
+            self.music.play(audio_path, audio_start + start / fps)
         self.started = time.monotonic()
         self.timer.start(max(1, int(1000 / fps / 2)))
 
@@ -174,8 +184,12 @@ class Playback(QObject):
         self.start_index = self.last_index
         self.started = time.monotonic()
         self.timer.start(max(1, int(1000 / fps / 2)))
-        if self.music and self.music.source:
-            self.music.play(self.music.source, self.last_index / fps)
+        if self.audio and self.music and self.music.source:
+            self.music.play(self.music.source, self.audio_start + self.last_index / fps)
+
+    def _apply_volume(self, seconds):
+        if self.audio and self.music:
+            self.music.set_volume(fade_gain(seconds, self.count / self.fps, self.fade_in, self.fade_out))
 
     def _tick(self):
         if self.loader is None:
@@ -198,6 +212,7 @@ class Playback(QObject):
         if due is not None:
             self.last_index = due[0]
             self.frame_ready.emit(*due)
+        self._apply_volume((time.monotonic() - self.started) + self.start_index / self.fps)
         # Hold the last frame for its full duration; a slow disk only adds lag.
         if self.last_index >= self.count - 1 and expected >= self.count:
             self.stop()

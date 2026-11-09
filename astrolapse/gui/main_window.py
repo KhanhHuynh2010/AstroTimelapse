@@ -8,7 +8,7 @@ from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths, QTimer
 from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QSlider, QFileDialog, QMessageBox, QProgressBar, QSpinBox, QTabWidget)
+    QSlider, QFileDialog, QMessageBox, QProgressBar, QSpinBox, QTabWidget, QDoubleSpinBox)
 
 from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
@@ -20,14 +20,18 @@ from astrolapse.export.image_exporter import ExportSettings, export_sequence
 from astrolapse.export.video_encoder import (AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings,
                                              render_video)
 from astrolapse.core.raw_decoder import RawSettings, RAW_EXTENSIONS
+from astrolapse.export.music import load_waveform
+from astrolapse.export.video_encoder import MAX_AUDIO_FADE
 from .image_viewer import ImageViewer
 from .luminance_chart import LuminanceChart
 from .frame_table import FrameTable
 from .playback import Playback
+from .soundtrack import SoundtrackWidget
 from .deflicker_panel import DeflickerPanel
 from .export_dialog import ImageExportDialog
 from .video_dialog import VideoRenderDialog
 from .raw_dialog import RawSettingsDialog
+from .app_icon import apply_app_icon, set_windows_app_id
 
 log = logging.getLogger(__name__)
 
@@ -149,6 +153,25 @@ class ExportWorker(QThread):
         except Exception as error:
             log.exception("Image export failed")
             self.error.emit(str(error))
+
+
+class WaveformWorker(QThread):
+    result = Signal(str, object, str)
+
+    def __init__(self, ffmpeg_path, audio_path):
+        super().__init__()
+        self.ffmpeg_path, self.audio_path = ffmpeg_path, audio_path
+        self.cancel = Event()
+
+    def run(self):
+        try:
+            waveform = load_waveform(self.ffmpeg_path, self.audio_path, cancel=self.cancel)
+            self.result.emit(self.audio_path, waveform, "")
+        except Cancelled:
+            pass
+        except Exception as error:
+            log.warning("Cannot read music waveform", exc_info=True)
+            self.result.emit(self.audio_path, None, str(error))
 
 
 class VideoWorker(QThread):
@@ -312,6 +335,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.chart, "Luminance graph")
         self.tabs.addTab(self.frame_table, "Frames")
+        self.tabs.addTab(self.build_music_tab(), "Music")
         content.addWidget(self.tabs)
         self.analysis_info = QLabel("No analysis yet")
         self.analysis_info.setWordWrap(True)
@@ -406,6 +430,7 @@ class MainWindow(QMainWindow):
         self.chart.set_corrected(None)
         self.frame_table.set_sequence(None)
         self.music_label.clear()
+        self.refresh_soundtrack()
         self.preview_source.clear()
         self.analysis_info.setText("No analysis yet")
         self.set_smoothing(21)
@@ -809,6 +834,7 @@ class MainWindow(QMainWindow):
         self.frame_label.setText(self.frame_text(index))
         self.chart.set_current(index)
         self.frame_table.set_current(index)
+        self.update_playhead(index)
         self.update_analysis_info()
         self.request_preview()
         self.update_controls()
@@ -896,7 +922,8 @@ class MainWindow(QMainWindow):
             ("Playback (corrected): exposure correction applied to cached previews" if corrections else
              "Playback (original): cached previews") + f" at {settings.fps} FPS; final quality is in Render Video")
         self.playback.start(preview_path, len(frames), start, settings.fps, size, corrections,
-                            settings.audio_path)
+                            settings.audio_path, settings.audio_start, settings.audio_fade_in,
+                            settings.audio_fade_out)
         self.update_controls()
 
     def show_playback_frame(self, index, image):
@@ -911,6 +938,7 @@ class MainWindow(QMainWindow):
         self.slider.blockSignals(False)
         self.frame_label.setText(self.frame_text(index))
         self.chart.set_current(index)
+        self.update_playhead(index)
 
     def playback_finished(self, index):
         self.update_controls()
@@ -928,7 +956,8 @@ class MainWindow(QMainWindow):
 
     def set_music(self, filename):
         try:
-            settings = replace(self.sequence.video_settings,
+            # A different song starts from its beginning.
+            settings = replace(self.sequence.video_settings, audio_start=0.0,
                                audio_path=str(Path(filename).resolve()) if filename else "")
         except ValueError as error:
             self.show_error(str(error))
@@ -941,6 +970,7 @@ class MainWindow(QMainWindow):
     def update_music_label(self):
         if not self.sequence:
             self.music_label.clear()
+            self.refresh_soundtrack()
             return
         settings = self.sequence.video_settings
         self.speed.blockSignals(True)
@@ -950,6 +980,116 @@ class MainWindow(QMainWindow):
         self.music_label.setText(f"Music: {music}")
         self.music_label.setToolTip(settings.audio_path)
         self.frame_label.setText(self.frame_text(self.current))
+        self.refresh_soundtrack()
+
+    def build_music_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        row = QHBoxLayout()
+        self.music_name = QLabel("No music")
+        row.addWidget(self.music_name, 1)
+        self.music_fade_in = QDoubleSpinBox()
+        self.music_fade_out = QDoubleSpinBox()
+        for title, control in (("Fade in", self.music_fade_in), ("Fade out", self.music_fade_out)):
+            control.setRange(0, MAX_AUDIO_FADE)
+            control.setSingleStep(0.5)
+            control.setDecimals(1)
+            control.setSuffix(" s")
+            edge = "start" if control is self.music_fade_in else "end"
+            control.setToolTip(f"{title} length at the {edge} of the video; 0 = no fade")
+            control.valueChanged.connect(self.music_fades_changed)
+            row.addWidget(QLabel(title))
+            row.addWidget(control)
+        self.music_import_button = QPushButton("Import Music…")
+        self.music_import_button.clicked.connect(self.import_music)
+        self.music_remove_button = QPushButton("Remove")
+        self.music_remove_button.clicked.connect(lambda: self.set_music(""))
+        row.addWidget(self.music_import_button)
+        row.addWidget(self.music_remove_button)
+        layout.addLayout(row)
+        self.soundtrack = SoundtrackWidget()
+        self.soundtrack.start_changed.connect(self.music_start_changed)
+        layout.addWidget(self.soundtrack, 1)
+        hint = QLabel("Drag the highlighted part of the song (or click the waveform) to choose where the "
+                      "music starts; its length equals the video at the current speed. Yellow line: volume.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.waveform_worker = None
+        self.waveform_path = None
+        self.pending_waveform = None
+        return tab
+
+    def refresh_soundtrack(self):
+        settings = self.sequence.video_settings if self.sequence else None
+        path = settings.audio_path if settings else ""
+        for control, value in ((self.music_fade_in, settings.audio_fade_in if settings else 0),
+                               (self.music_fade_out, settings.audio_fade_out if settings else 0)):
+            control.blockSignals(True)
+            control.setValue(value)
+            control.blockSignals(False)
+            control.setEnabled(bool(path))
+        self.music_remove_button.setEnabled(bool(path))
+        self.music_import_button.setEnabled(bool(settings))
+        self.music_name.setText(Path(path).name if path else "No music")
+        if not settings:
+            self.waveform_path = None
+            self.soundtrack.set_waveform(None, "Import images, then music")
+            return
+        self.soundtrack.set_region(settings.audio_start, len(self.sequence.frames) / settings.fps,
+                                   settings.audio_fade_in, settings.audio_fade_out)
+        if path != self.waveform_path:
+            self.waveform_path = path
+            if not path:
+                self.soundtrack.set_waveform(None, "Import music to show its waveform")
+            else:
+                self.soundtrack.set_waveform(None, "Reading waveform…")
+                self.start_waveform(settings.ffmpeg_path, path)
+        self.update_playhead(self.current)
+
+    def start_waveform(self, ffmpeg_path, path):
+        if self.waveform_worker is not None:
+            # Its late result is ignored; the newest request starts when it ends.
+            self.waveform_worker.cancel.set()
+            self.pending_waveform = (ffmpeg_path, path)
+            return
+        self.pending_waveform = None
+        self.waveform_worker = WaveformWorker(ffmpeg_path, path)
+        self.waveform_worker.result.connect(self.waveform_ready)
+        self.waveform_worker.finished.connect(self.waveform_finished)
+        self.waveform_worker.start()
+
+    def waveform_ready(self, path, waveform, error):
+        if path != self.waveform_path:
+            return
+        self.soundtrack.set_waveform(waveform, error)
+
+    def waveform_finished(self):
+        worker, self.waveform_worker = self.waveform_worker, None
+        worker.deleteLater()
+        if self.pending_waveform:
+            self.start_waveform(*self.pending_waveform)
+
+    def update_playhead(self, index):
+        settings = self.sequence.video_settings if self.sequence else None
+        self.soundtrack.set_playhead(settings.audio_start + index / settings.fps
+                                     if settings and settings.audio_path else None)
+
+    def music_start_changed(self, start):
+        if not self.sequence:
+            return
+        self.stop_playback()
+        self.sequence.video_settings = replace(self.sequence.video_settings, audio_start=start)
+        self.dirty = True
+        self.update_playhead(self.current)
+
+    def music_fades_changed(self):
+        if not self.sequence:
+            return
+        self.stop_playback()
+        self.sequence.video_settings = replace(self.sequence.video_settings,
+            audio_fade_in=self.music_fade_in.value(), audio_fade_out=self.music_fade_out.value())
+        self.dirty = True
+        self.refresh_soundtrack()
 
     @staticmethod
     def format_time(seconds):
@@ -971,6 +1111,7 @@ class MainWindow(QMainWindow):
         self.playback.change_fps(fps)
         index = self.playback.last_index if self.playback.playing else self.current
         self.frame_label.setText(self.frame_text(index))
+        self.refresh_soundtrack()  # The music region always spans the video length.
         self.statusBar().showMessage(
             f"Speed {fps} FPS: video length {self.format_time(len(self.sequence.frames) / fps)}")
 
@@ -1035,13 +1176,20 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.pending_preview = None
+        if self.waveform_worker is not None:
+            # Waveform decoding polls its cancel flag every 0.1 s.
+            self.pending_waveform = None
+            self.waveform_worker.cancel.set()
+            self.waveform_worker.wait(5000)
         event.accept()
 
 
 def run():
+    set_windows_app_id()  # Before any window exists, so the taskbar uses our icon.
     app = QApplication(sys.argv)
     app.setOrganizationName("AstroLapse")
     app.setApplicationName("AstroLapse")
+    apply_app_icon(app)
     logs = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
     logs.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=logs / "astrolapse.log", level=logging.INFO,

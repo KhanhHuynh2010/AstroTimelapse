@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import asdict, dataclass
 import logging
+import math
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -29,6 +30,8 @@ MIN_FPS, MAX_FPS = 1, 120
 AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"})
 AUDIO_FADE_SECONDS = 2.0
 AUDIO_BITRATE = "192k"
+MAX_AUDIO_FADE = 30.0
+MAX_AUDIO_START = 24 * 3600.0
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,11 @@ class VideoSettings:
     # Optional music: trimmed to the video length with a fade-out, or padded
     # with silence when shorter. The audio file is only read.
     audio_path: str = ""
+    # Seconds skipped at the start of the music file (trims its intro).
+    audio_start: float = 0.0
+    # Fade lengths in seconds at the start/end of the video; 0 disables a fade.
+    audio_fade_in: float = 0.0
+    audio_fade_out: float = AUDIO_FADE_SECONDS
 
     def __post_init__(self):
         for name, choices in (("resolution", _RESOLUTIONS), ("codec", {"h264", "h265"}),
@@ -60,6 +68,12 @@ class VideoSettings:
             raise ValueError("Invalid music file path")
         if self.audio_path and Path(self.audio_path).suffix.lower() not in AUDIO_EXTENSIONS:
             raise ValueError("Music must be MP3, WAV, M4A, AAC, FLAC, OGG or Opus")
+        for name, maximum in (("audio_start", MAX_AUDIO_START), ("audio_fade_in", MAX_AUDIO_FADE),
+                              ("audio_fade_out", MAX_AUDIO_FADE)):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= maximum:
+                raise ValueError(f"Music {name.removeprefix('audio_').replace('_', ' ')} must be "
+                                 f"from 0 to {maximum:g} seconds")
 
     @property
     def dimensions(self):
@@ -233,6 +247,9 @@ def _command(executable, output, settings, encoder, frame_count):
         "-i", "pipe:0"]
     duration = frame_count / settings.fps
     if settings.audio_path:
+        if settings.audio_start:
+            # Input seek: the video's audio begins this far into the music.
+            command += ["-ss", f"{settings.audio_start:.6f}"]
         command += ["-i", settings.audio_path, "-map", "0:v:0", "-map", "1:a:0"]
     else:
         command += ["-an"]
@@ -258,10 +275,15 @@ def _command(executable, output, settings, encoder, frame_count):
     if settings.codec == "h265":
         command += ["-tag:v", "hvc1"]
     if settings.audio_path:
-        fade = min(AUDIO_FADE_SECONDS, duration)
         # apad fills short music with silence; -t ends long music with the video.
-        command += ["-c:a", "aac", "-b:a", AUDIO_BITRATE,
-            "-af", f"apad,afade=t=out:st={max(0.0, duration - fade):.6f}:d={fade:.6f}",
+        filters = ["apad"]
+        fade_in = min(settings.audio_fade_in, duration)
+        if fade_in > 0:
+            filters.append(f"afade=t=in:st=0:d={fade_in:.6f}")
+        fade_out = min(settings.audio_fade_out, duration)
+        if fade_out > 0:
+            filters.append(f"afade=t=out:st={max(0.0, duration - fade_out):.6f}:d={fade_out:.6f}")
+        command += ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-af", ",".join(filters),
             "-t", f"{duration:.6f}"]
     command += ["-pix_fmt", "yuv420p", "-color_primaries", "bt709",
         "-color_trc", "iec61966-2-1", "-colorspace", "bt709", "-color_range", "tv",
