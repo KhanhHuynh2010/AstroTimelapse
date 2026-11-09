@@ -150,6 +150,9 @@ def test_music_tab_drag_fades_and_playback_offset(app, tmp_path, monkeypatch):
     class SilentMusic:
         source = ""
 
+        def __init__(self, on_error=None):
+            pass
+
         def play(self, path, seconds):
             self.source = path
             played.append(seconds)
@@ -220,3 +223,22 @@ def test_app_icon_is_optional_and_loaded_when_present(app, tmp_path, monkeypatch
     assert not app.windowIcon().isNull()
     (tmp_path / "app.ico").write_bytes(b"broken")  # .ico is preferred but unreadable here.
     assert app_icon.icon_path() == tmp_path / "app.ico" and not app_icon.apply_app_icon(app)
+
+
+def test_real_music_preview_honors_start_on_first_play_and_reports_errors(app, tmp_path):
+    from astrolapse.gui.playback import MusicPlayer
+    errors = []
+    player = MusicPlayer(on_error=errors.append)
+    if not player.available:
+        pytest.skip("QtMultimedia is unavailable")
+    player.set_volume(0.0)
+    player.play(str(write_song(tmp_path / "ten.wav", [(10.0, 0.3)])), 6.0)
+    wait(app, lambda: player.player.position() >= 6000, seconds=10)
+    assert not errors
+    player.stop()
+    broken = tmp_path / "broken.mp3"
+    broken.write_bytes(b"not audio at all")
+    player.play(str(broken), 0)
+    wait(app, lambda: errors, seconds=10)
+    assert errors[0].startswith("Music preview failed")
+    player.stop()

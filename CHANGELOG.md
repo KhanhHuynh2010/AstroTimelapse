@@ -12,6 +12,9 @@
   Saved in projects; older projects load with the previous behaviour.
 - Add an original "AL" night-sky icon (scripts/make_icon.py generates app.png and a
   16-256 px app.ico).
+- Fix: the first music preview ignored the chosen start (seek before the file
+  loaded); music preview errors are now logged and shown in the status bar, and
+  importing music opens the Music tab.
 - Optional application icon from astrolapse/resources/app.ico or app.png, with
   a Windows AppUserModelID so the taskbar shows it; the build script bundles it
   and uses app.ico as the executable icon.

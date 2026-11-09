@@ -9,6 +9,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 import time
@@ -104,30 +105,60 @@ class FrameLoader(Thread):
 class MusicPlayer:
     """Thin optional wrapper; playback works silently if QtMultimedia is unavailable."""
 
-    def __init__(self):
+    def __init__(self, on_error=None):
         self.player = None
+        self.on_error = on_error
+        self.pending_position = None
+        self.last_error = ""
         try:
             from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
             self.player = QMediaPlayer()
             self.output = QAudioOutput()
             self.player.setAudioOutput(self.output)
+            self._ready = (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia,
+                           QMediaPlayer.MediaStatus.BufferingMedia)
+            self.player.mediaStatusChanged.connect(self._status_changed)
+            self.player.errorOccurred.connect(self._error)
         except Exception:
             log.warning("Music preview is unavailable", exc_info=True)
             self.player = None
+            self._report("Music preview is unavailable (QtMultimedia could not start)")
         self.source = ""
 
     @property
     def available(self):
         return self.player is not None
 
+    def _report(self, message):
+        self.last_error = message
+        if self.on_error:
+            self.on_error(message)
+
+    def _error(self, error, text):
+        log.warning("Music preview error %s: %s (%s)", error, text, self.source)
+        self._report(f"Music preview failed: {text or error}")
+
+    def _status_changed(self, status):
+        # A seek requested before the file finished loading is applied here;
+        # QMediaPlayer ignores setPosition on media that is still loading.
+        if self.pending_position is not None and status in self._ready:
+            self.player.setPosition(self.pending_position)
+            self.pending_position = None
+
     def play(self, path, seconds):
         if not self.player or not path:
             return
+        position = int(seconds * 1000)
         if path != self.source:
             self.player.setSource(QUrl.fromLocalFile(path))
             self.source = path
-        self.player.setPosition(int(seconds * 1000))
+        if self.player.mediaStatus() in self._ready:
+            self.player.setPosition(position)
+            self.pending_position = None
+        else:
+            self.pending_position = position
         self.player.play()
+        log.info("Music preview: %s from %.2f s", Path(path).name, seconds)
 
     def set_volume(self, gain):
         if self.player:
@@ -141,6 +172,7 @@ class MusicPlayer:
 class Playback(QObject):
     """Drive frame display from wall-clock time so video stays in sync with music."""
     frame_ready = Signal(int, object)
+    music_error = Signal(str)
     finished = Signal(int)
 
     def __init__(self, parent=None):
@@ -170,7 +202,7 @@ class Playback(QObject):
         self.audio = bool(audio_path)
         if audio_path:
             if self.music is None:
-                self.music = MusicPlayer()
+                self.music = MusicPlayer(on_error=self.music_error.emit)
             self._apply_volume(start / fps)
             self.music.play(audio_path, audio_start + start / fps)
         self.started = time.monotonic()

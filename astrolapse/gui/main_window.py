@@ -312,6 +312,7 @@ class MainWindow(QMainWindow):
         self.playback = Playback(self)
         self.playback.frame_ready.connect(self.show_playback_frame)
         self.playback.finished.connect(self.playback_finished)
+        self.playback.music_error.connect(lambda message: self.statusBar().showMessage(message, 15000))
         for widget in (self.play_button, self.speed, self.previous, self.slider, self.next, self.frame_label,
                        self.music_label):
             navigation.addWidget(widget)
@@ -966,6 +967,8 @@ class MainWindow(QMainWindow):
         self.sequence.video_settings = settings
         self.dirty = True
         self.update_music_label()
+        if filename:
+            self.tabs.setCurrentIndex(self.tabs.count() - 1)  # Show the new song's waveform.
 
     def update_music_label(self):
         if not self.sequence:
@@ -1061,6 +1064,8 @@ class MainWindow(QMainWindow):
     def waveform_ready(self, path, waveform, error):
         if path != self.waveform_path:
             return
+        if error:
+            self.statusBar().showMessage(f"Music waveform unavailable: {error}", 15000)
         self.soundtrack.set_waveform(waveform, error)
 
     def waveform_finished(self):
