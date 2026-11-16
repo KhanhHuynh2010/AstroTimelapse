@@ -1,10 +1,11 @@
 from dataclasses import replace
+import json
 import logging
 from pathlib import Path
 import sys
 from threading import Event
 
-from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths, QTimer
+from PySide6.QtCore import QSettings, QThread, Signal, Qt, QSize, QStandardPaths, QTimer
 from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
@@ -15,8 +16,10 @@ from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
 from astrolapse.core.luminance_analyzer import Analysis, analyze_sequence, smooth_brightness
 from astrolapse.core.luminance_analyzer import source_signature
+from PIL import Image
+
 from astrolapse.core.deflicker_engine import (DeflickerSettings, calculate_corrections,
-                                             load_corrected_preview)
+                                             exposure_lut_8bit, load_corrected_preview)
 from astrolapse.export.image_exporter import ExportSettings, export_sequence
 from astrolapse.export.video_encoder import (AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings,
                                              render_video)
@@ -68,16 +71,26 @@ class ImportWorker(QThread):
 class PreviewWorker(QThread):
     result = Signal(int, object, str)
 
-    def __init__(self, token, path, cache, ev=None, signature=None, raw_key=None):
+    def __init__(self, token, path, cache, ev=None, signature=None, raw_key=None, quick=False):
         super().__init__()
         self.token, self.path, self.cache = token, path, cache
         self.ev, self.signature = ev, signature
         self.raw_key = raw_key
+        # Quick: correct the cached 8-bit preview (as playback does) while the
+        # slider is dragged; the full-precision preview follows on release.
+        self.quick = quick
 
     def run(self):
         try:
             if self.ev is None:
                 image = QImage(str(self.cache.get(Path(self.path))))
+            elif self.quick:
+                with Image.open(self.cache.get(Path(self.path))) as cached:
+                    preview = cached.convert("RGB")
+                if self.ev != 0:
+                    preview = preview.point(exposure_lut_8bit(self.ev).tolist() * 3)
+                image = QImage(preview.tobytes(), preview.width, preview.height,
+                               preview.width * 3, QImage.Format.Format_RGB888).copy()
             else:
                 if self.signature != source_signature(self.path):
                     raise ValueError("Source changed since analysis; analyze again")
@@ -204,9 +217,16 @@ class VideoWorker(QThread):
             self.error.emit(str(error))
 
 
+# Video choices remembered between projects; music belongs to one project.
+_VIDEO_DEFAULT_KEYS = ("resolution", "fps", "codec", "hardware", "quality", "fit", "ffmpeg_path")
+
+
 class MainWindow(QMainWindow):
-    def __init__(self, cache_root=None):
+    def __init__(self, cache_root=None, settings=None):
+        """settings: optional QSettings for window layout, last folders and
+        default export/video choices. Without it nothing is remembered."""
         super().__init__()
+        self.app_settings = settings
         self.setWindowTitle("AstroLapse — Timelapse editor")
         self.resize(1200, 800)
         root = cache_root or Path(QStandardPaths.writableLocation(
@@ -284,7 +304,7 @@ class MainWindow(QMainWindow):
             else:
                 toolbar.addAction(entry)
         toolbar.widgetForAction(self.render_action).setObjectName("primaryAction")
-        splitter = QSplitter()
+        splitter = self.splitter = QSplitter()
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(1)
         left = QWidget()
@@ -330,6 +350,7 @@ class MainWindow(QMainWindow):
         self.next.clicked.connect(lambda: self.navigate(self.current + 1))
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.valueChanged.connect(self.navigate)
+        self.slider.sliderReleased.connect(self.slider_released)
         self.frame_label = QLabel("0 / 0")
         self.frame_label.setObjectName("valueLabel")
         self.play_button = QPushButton("Play")
@@ -412,6 +433,41 @@ class MainWindow(QMainWindow):
         play_action.triggered.connect(self.toggle_playback)
         self.addAction(play_action)
         self.update_controls()
+        self.restore_window()
+
+    # Remembered application settings ----------------------------------------
+    def stored(self, key, default=None):
+        return default if self.app_settings is None else self.app_settings.value(key, default)
+
+    def store(self, key, value):
+        if self.app_settings is not None:
+            self.app_settings.setValue(key, value)
+
+    def stored_folder(self, key):
+        """A remembered folder that still exists, else an empty string."""
+        folder = self.stored(key, "")
+        return folder if isinstance(folder, str) and folder and Path(folder).is_dir() else ""
+
+    def restore_window(self):
+        geometry, splitter = self.stored("window/geometry"), self.stored("window/splitter")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        if splitter is not None:
+            self.splitter.restoreState(splitter)
+
+    def default_video_settings(self):
+        """Last used resolution/encoder choices; invalid stored data is ignored."""
+        try:
+            data = json.loads(self.stored("defaults/video", "") or "{}")
+            return VideoSettings.from_dict({key: data[key] for key in _VIDEO_DEFAULT_KEYS if key in data})
+        except (ValueError, TypeError, AttributeError):
+            return VideoSettings()
+
+    def default_export_settings(self):
+        try:
+            return ExportSettings.from_dict(json.loads(self.stored("defaults/export", "") or "{}"))
+        except (ValueError, TypeError):
+            return ExportSettings()
 
     def update_controls(self):
         importing = self.import_worker is not None
@@ -485,8 +541,11 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def import_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Import image sequence")
+        folder = QFileDialog.getExistingDirectory(self, "Import image sequence",
+                                                  self.stored_folder("folders/import"))
         if folder and self.confirm_discard():
+            # Remember the parent: the next sequence is usually a sibling folder.
+            self.store("folders/import", str(Path(folder).parent))
             self.start_import(Path(folder))
 
     def start_import(self, folder, ordered=None, current=0, project=None,
@@ -533,8 +592,8 @@ class MainWindow(QMainWindow):
         self.cache = self.pending_cache
         sequence.smoothing_window = self.pending_window
         sequence.deflicker_settings = self.pending_deflicker or DeflickerSettings()
-        sequence.export_settings = self.pending_export_settings or ExportSettings()
-        sequence.video_settings = self.pending_video_settings or VideoSettings()
+        sequence.export_settings = self.pending_export_settings or self.default_export_settings()
+        sequence.video_settings = self.pending_video_settings or self.default_video_settings()
         if self.pending_analysis and self.pending_analysis.matches_sources(sequence.frames,
                 **_raw_options(sequence.frames, sequence.raw_settings)):
             sequence.analysis = self.pending_analysis
@@ -739,6 +798,7 @@ class MainWindow(QMainWindow):
             return
         settings = settings or self.sequence.export_settings
         self.sequence.export_settings = settings
+        self.store("defaults/export", json.dumps(settings.to_dict()))
         self.dirty = True
         self.export_outcome = None
         self.export_worker = ExportWorker(self.sequence, destination, settings)
@@ -790,6 +850,8 @@ class MainWindow(QMainWindow):
             return
         settings = settings or self.sequence.video_settings
         self.sequence.video_settings = VideoSettings.from_dict(settings.to_dict())
+        chosen = self.sequence.video_settings.to_dict()
+        self.store("defaults/video", json.dumps({key: chosen[key] for key in _VIDEO_DEFAULT_KEYS}))
         self.dirty = True
         self.video_outcome = None
         self.statusBar().setToolTip("")
@@ -900,23 +962,34 @@ class MainWindow(QMainWindow):
             signature = self.sequence.analysis.signatures[self.current]
             raw_key = self.sequence.analysis.raw_settings_key
         path = self.sequence.frames[self.current]
+        quick = ev is not None and self.slider.isSliderDown()
         if Path(path).suffix.lower() not in RAW_EXTENSIONS:
             self.preview_source.clear()
         elif ev is None:
             self.preview_source.setText("Original: camera-embedded JPEG preview when available "
                                         "(camera rendering, not the RAW development used for export)")
+        elif quick:
+            self.preview_source.setText("Scrubbing: correction applied to the cached preview; "
+                                        "release the slider for the RAW development")
         else:
             self.preview_source.setText("Corrected: developed from RAW with the current RAW settings")
-        self.pending_preview = (self.preview_token, path, ev, signature, raw_key)
-        self.viewer.message("Loading corrected preview…" if ev is not None else "Loading original preview…")
+        self.pending_preview = (self.preview_token, path, ev, signature, raw_key, quick)
+        if self.viewer.image.isNull():
+            # Keep the previous frame on screen while the next one loads.
+            self.viewer.message("Loading corrected preview…" if ev is not None else "Loading original preview…")
         self.start_preview()
+
+    def slider_released(self):
+        # Replace the quick scrubbing preview with the full-precision one.
+        if self.sequence and self.deflicker.corrected():
+            self.request_preview()
 
     def start_preview(self):
         if self.preview_worker or self.pending_preview is None:
             return
-        token, path, ev, signature, raw_key = self.pending_preview
+        token, path, ev, signature, raw_key, quick = self.pending_preview
         self.pending_preview = None
-        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature, raw_key)
+        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature, raw_key, quick)
         self.preview_worker.result.connect(self.preview_complete)
         self.preview_worker.finished.connect(self.preview_finished)
         self.preview_worker.start()
@@ -1169,11 +1242,13 @@ class MainWindow(QMainWindow):
             return False
         path = self.project_path
         if path is None:
-            filename, _ = QFileDialog.getSaveFileName(self, "Save project", "Untitled.astrolapse",
-                                                     "AstroLapse project (*.astrolapse)")
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Save project", str(Path(self.stored_folder("folders/project")) / "Untitled.astrolapse"),
+                "AstroLapse project (*.astrolapse)")
             if not filename:
                 return False
             path = Path(filename)
+            self.store("folders/project", str(path.parent))
             if path.suffix.lower() != ".astrolapse":
                 path = path.with_suffix(".astrolapse")
                 if path.exists() and QMessageBox.question(self, "Replace project?",
@@ -1191,11 +1266,12 @@ class MainWindow(QMainWindow):
             return False
 
     def open_project(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "Open project", "",
+        filename, _ = QFileDialog.getOpenFileName(self, "Open project", self.stored_folder("folders/project"),
                                                  "AstroLapse project (*.astrolapse)")
         if filename and self.confirm_discard():
             try:
                 path = Path(filename)
+                self.store("folders/project", str(path.parent))
                 sequence, current = load_project(path)
                 self.start_import(Path(sequence.folder), sequence.frames, current, path,
                                   sequence.analysis, sequence.smoothing_window, sequence.warnings,
@@ -1230,6 +1306,8 @@ class MainWindow(QMainWindow):
             self.pending_waveform = None
             self.waveform_worker.cancel.set()
             self.waveform_worker.wait(5000)
+        self.store("window/geometry", self.saveGeometry())
+        self.store("window/splitter", self.splitter.saveState())
         event.accept()
 
 
@@ -1243,6 +1321,6 @@ def run():
     logs.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=logs / "astrolapse.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    window = MainWindow()
+    window = MainWindow(settings=QSettings())
     window.show()
     sys.exit(app.exec())

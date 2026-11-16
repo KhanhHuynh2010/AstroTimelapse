@@ -238,18 +238,24 @@ def is_pillow_source(path):
     return not is_raw(path) and Path(path).suffix.lower() not in {".tif", ".tiff"}
 
 
-def load_corrected_rgb(path, ev):
+def load_corrected_rgb(path, ev, draft_size=None):
     """Corrected, oriented RGB image of an 8-bit JPEG/PNG source.
 
     Same checks and the same bytes as load_source + apply_exposure converted
     to RGB, but decode, lookup and orientation stay inside Pillow, which
     releases the GIL: parallel frame preparation scales instead of queueing
     on NumPy copies.
+
+    draft_size is for previews only: a JPEG may then be decoded at a reduced
+    scale no smaller than that size on either axis, which is much faster but
+    no longer the full-resolution raster. Export and video never pass it.
     """
     _validate_ev(ev)
     with Image.open(path) as image:
         orientation = image.getexif().get(274, 1)
         check_pillow_image(image)
+        if draft_size is not None:
+            image.draft("RGB", draft_size)
         if image.mode not in {"RGB", "L", "1", "P"} or "transparency" in image.info:
             raise ValueError("Correction requires opaque 8-bit RGB/grayscale JPEG or PNG")
         if orientation != 1 and orientation not in _TRANSPOSE:
@@ -265,7 +271,8 @@ def load_corrected_rgb(path, ev):
 def load_corrected_preview(path, ev, size=(1600, 1000), raw_settings=None):
     """Correct at source precision before converting to an 8-bit RGB preview."""
     if is_pillow_source(path):
-        image = load_corrected_rgb(path, ev)
+        # The longer side covers either orientation of the preview box.
+        image = load_corrected_rgb(path, ev, draft_size=(max(size), max(size)))
         image.thumbnail(size)
         return image
     decoded = load_source(path, raw_settings=raw_settings) if is_raw(path) else load_source(path)

@@ -36,6 +36,13 @@ class FrameTable(QTableWidget):
             self.frame_selected.emit(row)
 
     def _set(self, row, column, text, align_right=True):
+        item = self.item(row, column)
+        if item is not None:
+            # Reuse cells: dragging Strength updates every row on each step,
+            # and most texts do not change.
+            if item.text() != text:
+                item.setText(text)
+            return
         item = QTableWidgetItem(text)
         if align_right:
             item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -48,6 +55,8 @@ class FrameTable(QTableWidget):
             frames = sequence.frames if sequence else []
             metadata = sequence.metadata if sequence and len(sequence.metadata) == len(frames) else []
             intervals = capture_intervals(metadata) if metadata else [None] * len(frames)
+            # Rebuild from empty so cells of a previous sequence are not reused.
+            self.setRowCount(0)
             self.setRowCount(len(frames))
             for row, path in enumerate(frames):
                 meta = metadata[row] if metadata else None
@@ -79,6 +88,8 @@ class FrameTable(QTableWidget):
                     self.item(row, _ANALYSIS_COLUMN).setToolTip(frame.error)
                 else:
                     self._set(row, _ANALYSIS_COLUMN, _ev(frame.brightness if frame else None))
+                    if self.item(row, _ANALYSIS_COLUMN).toolTip():
+                        self.item(row, _ANALYSIS_COLUMN).setToolTip("")
                 self._set(row, _ANALYSIS_COLUMN + 1, _ev(target))
                 self._set(row, _ANALYSIS_COLUMN + 2, "" if ev is None else f"{ev:+.3f}")
         finally:

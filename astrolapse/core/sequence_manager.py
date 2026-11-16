@@ -1,7 +1,10 @@
 """Sequence scanning and disk-backed display cache, independent of Qt."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 import hashlib
 import logging
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -21,6 +24,11 @@ if TYPE_CHECKING:
     from astrolapse.export.video_encoder import VideoSettings
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"} | RAW_EXTENSIONS
+# Frames imported concurrently. TIFF and RAW previews decode the full frame
+# (16-bit TIFF, RAW fallback), so fewer of them are held in memory at once.
+IMPORT_WORKERS = 8
+TIFF_IMPORT_WORKERS = 4
+RAW_IMPORT_WORKERS = 2
 
 
 class Cancelled(Exception):
@@ -130,16 +138,12 @@ def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args
     result.raw_settings = settings
     seen = set()
     numbers = {}
-    for index, path in enumerate(paths):
+
+    def import_frame(path):
+        """Runs on a pool worker: (metadata, size, thumbnail path | None, warning | None)."""
         if cancel.is_set():
             raise Cancelled()
-        key = natural_key(path)
-        if key in seen:
-            result.warnings.append(f"Ambiguous filename ordering: {path.name}")
-        seen.add(key)
-        # Keep unreadable/missing entries, preserving the exact frame order.
-        result.frames.append(str(path.resolve()))
-        result.metadata.append(read_metadata(path))
+        metadata = read_metadata(path)
         try:
             if is_raw(path):
                 preview_path = cache.get(path, cancel=cancel)
@@ -151,19 +155,54 @@ def scan(folder: Path, cache: PreviewCache, cancel: Event, progress=lambda *args
                 cache.get(path)
             if cancel.is_set():
                 raise Cancelled()
-            thumb = cache.get(path, True)
-            result.sizes.append(size)
+            return metadata, size, cache.get(path, True), None
         except Cancelled:
             raise
         except Exception as error:
             logging.getLogger(__name__).warning("Cannot import %s", path, exc_info=True)
-            result.sizes.append((0, 0))
-            result.warnings.append(f"{path.name}: {error}")
-            thumb = None
-        match = re.match(r"^(.*?)(\d+)(\D*)$", path.name)
-        if match:
-            numbers.setdefault((match[1], match[3]), []).append(int(match[2]))
-        progress(index + 1, len(paths), str(thumb) if thumb else "")
+            return metadata, (0, 0), None, f"{path.name}: {error}"
+
+    # Previews are built concurrently (decoding releases the GIL); results and
+    # progress stay in frame order and are reported from the calling thread.
+    # Every worker has finished before this returns or raises.
+    limit = (RAW_IMPORT_WORKERS if any(map(is_raw, paths)) else
+             TIFF_IMPORT_WORKERS if any(p.suffix.lower() in {".tif", ".tiff"} for p in paths) else
+             IMPORT_WORKERS)
+    workers = max(1, min(limit, (os.cpu_count() or 2) - 1, len(paths)))
+    pending = deque()
+    submitted = 0
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="AstroLapse import")
+    try:
+        for index, path in enumerate(paths):
+            if cancel.is_set():
+                raise Cancelled()
+            while submitted < len(paths) and len(pending) < 2 * workers:
+                pending.append(pool.submit(import_frame, paths[submitted]))
+                submitted += 1
+            future = pending.popleft()
+            while not future.done():
+                if cancel.is_set():
+                    raise Cancelled()
+                wait((future,), timeout=0.05)
+            metadata, size, thumb, warning = future.result()
+            key = natural_key(path)
+            if key in seen:
+                result.warnings.append(f"Ambiguous filename ordering: {path.name}")
+            seen.add(key)
+            # Keep unreadable/missing entries, preserving the exact frame order.
+            result.frames.append(str(path.resolve()))
+            result.metadata.append(metadata)
+            result.sizes.append(size)
+            if warning:
+                result.warnings.append(warning)
+            match = re.match(r"^(.*?)(\d+)(\D*)$", path.name)
+            if match:
+                numbers.setdefault((match[1], match[3]), []).append(int(match[2]))
+            progress(index + 1, len(paths), str(thumb) if thumb else "")
+    finally:
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True)
     valid = {size for size in result.sizes if size != (0, 0)}
     if len(valid) > 1:
         result.warnings.append("Sequence contains inconsistent image dimensions")

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — responsiveness (2026-11-16)
+
+- Import builds previews for up to 8 frames at once (4 with TIFF, 2 with RAW);
+  frame order, warnings and progress are unchanged. 60 synthetic 4096x2731
+  JPEG frames, fresh cache: 4.6 s -> 1.3 s.
+- Corrected preview: JPEG sources decode at a reduced scale for the preview,
+  and while the frame slider is dragged the correction is applied to the
+  cached preview; the full-precision preview follows on release. The previous
+  frame stays on screen while the next one loads.
+- The luminance chart is rendered once and only the cursor is redrawn while
+  navigating or playing; the Frames table reuses its cells when corrections
+  change.
+- The app remembers the window layout, the last import/project folders and
+  the last used export and video choices (resolution, FPS, codec, encoder,
+  quality, fit, FFmpeg path) as defaults for new sequences. Projects keep
+  their own saved settings.
+
 ## Unreleased — faster 8-bit rendering and new interface theme (2026-11-16)
 
 - 8-bit JPEG/PNG frames are corrected inside Pillow (decode, lookup table,

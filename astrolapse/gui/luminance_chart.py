@@ -2,7 +2,7 @@
 import math
 
 from PySide6.QtCore import Qt, QRectF, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from . import theme
@@ -17,9 +17,13 @@ class LuminanceChart(QWidget):
         self.analysis = None
         self.corrected = None
         self.current = 0
+        # The curves change rarely but the cursor moves every playback frame,
+        # so the static plot is rendered once into a pixmap.
+        self._plot = None
 
     def set_analysis(self, analysis):
         self.analysis = analysis
+        self._plot = None
         self.update()
 
     def set_current(self, index):
@@ -28,7 +32,12 @@ class LuminanceChart(QWidget):
 
     def set_corrected(self, values):
         self.corrected = values
+        self._plot = None
         self.update()
+
+    def resizeEvent(self, event):
+        self._plot = None
+        super().resizeEvent(event)
 
     def plot_rect(self):
         return QRectF(56, 34, max(1, self.width() - 72), max(1, self.height() - 60))
@@ -41,7 +50,26 @@ class LuminanceChart(QWidget):
             self.frame_selected.emit(index)
 
     def paintEvent(self, event):
+        ratio = self.devicePixelRatioF()
+        if self._plot is None or self._plot.devicePixelRatio() != ratio:
+            self._plot = QPixmap(self.size() * ratio)
+            self._plot.setDevicePixelRatio(ratio)
+            self._plot.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(self._plot)
+            self._has_curves = self._paint_plot(painter)
+            painter.end()
         painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._plot)
+        if self._has_curves:
+            rect = self.plot_rect()
+            count = len(self.analysis.frames)
+            x = int(rect.left() + self.current / max(count - 1, 1) * rect.width())
+            painter.setPen(QPen(QColor(theme.TEXT), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(x, int(rect.top()), x, int(rect.bottom()))
+
+    def _paint_plot(self, painter):
+        """Draw everything except the cursor; True when curves were drawn."""
+        painter.setFont(self.font())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.plot_rect()
         metrics = painter.fontMetrics()
@@ -61,14 +89,14 @@ class LuminanceChart(QWidget):
         painter.setPen(QColor(theme.MUTED))
         if not self.analysis:
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Analyze the sequence to display brightness")
-            return
+            return False
         curves = [[frame.brightness for frame in self.analysis.frames], self.analysis.target]
         if self.corrected is not None and len(self.corrected) == len(self.analysis.frames):
             curves.append(self.corrected)
         values = [math.log2(max(v, 1e-10)) for curve in curves for v in curve if v is not None]
         if not values:
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No readable frames; inspect analysis warnings")
-            return
+            return False
         low, high = min(values), max(values)
         margin = max(0.1, (high - low) * 0.08)
         low, high = low - margin, high + margin
@@ -103,11 +131,9 @@ class LuminanceChart(QWidget):
                 painter.drawEllipse(QRectF(x - 1.5, y - 1.5, 3, 3))
                 connected = True
             painter.drawPath(path)
-        x = point(self.current, 1)[0]
-        painter.setPen(QPen(QColor(theme.TEXT), 1, Qt.PenStyle.DashLine))
-        painter.drawLine(int(x), int(rect.top()), int(x), int(rect.bottom()))
         painter.setPen(QColor(theme.MUTED))
         labels = QRectF(rect.left(), rect.bottom() + 4, rect.width(), 18)
         painter.drawText(labels, Qt.AlignmentFlag.AlignLeft, "Frame 1")
         painter.drawText(labels, Qt.AlignmentFlag.AlignRight, str(count))
         painter.drawText(labels, Qt.AlignmentFlag.AlignHCenter, "Click to jump to a frame")
+        return True
