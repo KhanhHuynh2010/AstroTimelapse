@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — viewer zoom and pan (2026-11-16)
+
+- The viewer zooms with the mouse wheel (around the cursor), pans by dragging
+  and toggles fit / 100% by double-click or the new button beside the speed
+  control. 100% means one source pixel per screen pixel.
+- When zoomed in, the current frame is loaded at full resolution (corrected
+  or original) instead of the 1600 px preview; zoom and position are kept
+  while browsing so frames can be compared. RAW originals stay the camera's
+  embedded preview; scrubbing uses the light cached preview.
+
 ## Unreleased — 10-bit HEVC, crop position, more resolutions (2026-11-16)
 
 - Optional 10-bit H.265 output (HEVC Main 10). Frames are piped to FFmpeg as

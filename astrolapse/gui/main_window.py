@@ -71,19 +71,38 @@ class ImportWorker(QThread):
 class PreviewWorker(QThread):
     result = Signal(int, object, str)
 
-    def __init__(self, token, path, cache, ev=None, signature=None, raw_key=None, quick=False):
+    def __init__(self, token, path, cache, ev=None, signature=None, raw_key=None, quick=False,
+                 full=False):
         super().__init__()
         self.token, self.path, self.cache = token, path, cache
         self.ev, self.signature = ev, signature
         self.raw_key = raw_key
+        # Full: the whole frame at source resolution, for the zoomed viewer.
+        self.full = full
         # Quick: correct the cached 8-bit preview (as playback does) while the
         # slider is dragged; the full-precision preview follows on release.
         self.quick = quick
 
+    @staticmethod
+    def _to_qimage(preview):
+        return QImage(preview.tobytes(), preview.width, preview.height,
+                      preview.width * 3, QImage.Format.Format_RGB888).copy()
+
+    def _original(self):
+        if self.full and Path(self.path).suffix.lower() not in RAW_EXTENSIONS:
+            try:
+                return self._to_qimage(load_corrected_preview(Path(self.path), 0.0, size=None).convert("RGB"))
+            except Exception:
+                # E.g. a non-sRGB profile: still browsable from the cached preview.
+                log.info("Full-resolution original unavailable for %s; using the preview", self.path,
+                         exc_info=True)
+        # RAW originals stay the camera's embedded preview at any zoom.
+        return QImage(str(self.cache.get(Path(self.path))))
+
     def run(self):
         try:
             if self.ev is None:
-                image = QImage(str(self.cache.get(Path(self.path))))
+                image = self._original()
             elif self.quick:
                 with Image.open(self.cache.get(Path(self.path))) as cached:
                     preview = cached.convert("RGB")
@@ -96,8 +115,10 @@ class PreviewWorker(QThread):
                     raise ValueError("Source changed since analysis; analyze again")
                 if Path(self.path).suffix.lower() in RAW_EXTENSIONS and self.cache.raw_settings.cache_key() != self.raw_key:
                     raise ValueError("RAW processing profile changed; analyze again")
-                preview = load_corrected_preview(Path(self.path), self.ev,
-                    **_raw_options([self.path], self.cache.raw_settings)).convert("RGB")
+                options = _raw_options([self.path], self.cache.raw_settings)
+                if self.full:
+                    options["size"] = None
+                preview = load_corrected_preview(Path(self.path), self.ev, **options).convert("RGB")
                 if self.signature != source_signature(self.path):
                     raise ValueError("Source changed during preview; analyze again")
                 if Path(self.path).suffix.lower() in RAW_EXTENSIONS and self.cache.raw_settings.cache_key() != self.raw_key:
@@ -361,6 +382,14 @@ class MainWindow(QMainWindow):
         self.play_button.clicked.connect(self.toggle_playback)
         self.music_label = QLabel()
         self.music_label.setObjectName("mutedLabel")
+        self.zoom_button = QPushButton("Fit")
+        self.zoom_button.setMinimumWidth(64)
+        self.zoom_button.setToolTip("Switch between fitting the frame and 100% (one source pixel per "
+                                    "screen pixel). In the viewer: wheel zooms, drag pans, "
+                                    "double-click toggles.")
+        self.zoom_button.clicked.connect(lambda: self.viewer.toggle_actual_size())
+        self.viewer.zoom_changed.connect(lambda: self.zoom_button.setText(self.viewer.zoom_text()))
+        self.viewer.detail_needed.connect(self.viewer_needs_detail)
         self.speed = QSpinBox()
         self.speed.setRange(MIN_FPS, MAX_FPS)
         self.speed.setSuffix(" FPS")
@@ -373,7 +402,7 @@ class MainWindow(QMainWindow):
         self.playback.finished.connect(self.playback_finished)
         self.playback.music_error.connect(lambda message: self.statusBar().showMessage(message, 15000))
         for widget in (self.play_button, self.previous, self.slider, self.next, self.frame_label,
-                       self.speed):
+                       self.speed, self.zoom_button):
             navigation.addWidget(widget, 1 if widget is self.slider else 0)
         content.addLayout(navigation)
         analysis_controls = QHBoxLayout()
@@ -975,23 +1004,35 @@ class MainWindow(QMainWindow):
                                         "release the slider for the RAW development")
         else:
             self.preview_source.setText("Corrected: developed from RAW with the current RAW settings")
-        self.pending_preview = (self.preview_token, path, ev, signature, raw_key, quick)
+        # While scrubbing, even the original stays the light cached preview.
+        full = self.viewer.zoom is not None and not self.slider.isSliderDown()
+        self.pending_preview = (self.preview_token, path, ev, signature, raw_key, quick, full)
         if self.viewer.image.isNull():
             # Keep the previous frame on screen while the next one loads.
             self.viewer.message("Loading corrected preview…" if ev is not None else "Loading original preview…")
         self.start_preview()
 
+    def source_width(self, index):
+        """Width of the full-resolution frame, so the viewer's 100% means source pixels."""
+        sizes = self.sequence.sizes if self.sequence else []
+        return sizes[index][0] if 0 <= index < len(sizes) else 0
+
+    def viewer_needs_detail(self):
+        # The viewer zoomed in on a reduced preview: fetch the whole frame.
+        if self.sequence and not self.playback.playing and not self.slider.isSliderDown():
+            self.request_preview()
+
     def slider_released(self):
         # Replace the quick scrubbing preview with the full-precision one.
-        if self.sequence and self.deflicker.corrected():
+        if self.sequence and (self.deflicker.corrected() or self.viewer.zoom is not None):
             self.request_preview()
 
     def start_preview(self):
         if self.preview_worker or self.pending_preview is None:
             return
-        token, path, ev, signature, raw_key, quick = self.pending_preview
+        token, path, ev, signature, raw_key, quick, full = self.pending_preview
         self.pending_preview = None
-        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature, raw_key, quick)
+        self.preview_worker = PreviewWorker(token, path, self.cache, ev, signature, raw_key, quick, full)
         self.preview_worker.result.connect(self.preview_complete)
         self.preview_worker.finished.connect(self.preview_finished)
         self.preview_worker.start()
@@ -1001,7 +1042,7 @@ class MainWindow(QMainWindow):
             if error:
                 self.viewer.message(f"Frame unavailable\n{error}")
             else:
-                self.viewer.show_image(image)
+                self.viewer.show_image(image, self.source_width(self.current))
 
     def preview_finished(self):
         self.preview_worker.deleteLater()
@@ -1052,7 +1093,7 @@ class MainWindow(QMainWindow):
         if image is None:
             self.viewer.message(f"Frame {index + 1} preview unavailable")
         else:
-            self.viewer.show_image(image)
+            self.viewer.show_image(image, self.source_width(index))
         self.slider.blockSignals(True)
         self.slider.setValue(index)
         self.slider.blockSignals(False)

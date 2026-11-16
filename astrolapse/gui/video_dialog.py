@@ -145,7 +145,8 @@ class VideoRenderDialog(QDialog):
                                       "top (or left) edge, right end keeps the bottom (or right) edge.")
         self.crop_label = QLabel()
         self.crop_label.setObjectName("mutedLabel")
-        self.crop_label.setMinimumWidth(96)
+        self.crop_label.setMinimumWidth(130)
+        self.quality.setMinimumWidth(64)
         crop = QHBoxLayout()
         crop.addWidget(self.crop_position, 1)
         crop.addWidget(self.crop_label)
@@ -217,8 +218,8 @@ class VideoRenderDialog(QDialog):
         cropping = self.fit.currentData() == "crop"
         self.crop_position.setEnabled(cropping)
         value = self.crop_position.value()
-        self.crop_label.setText("Centre" if value == 50 else
-                                f"{100 - value}% top/left" if value < 50 else f"{value}% bottom/right")
+        self.crop_label.setText("Centre" if value == 50 else "Top / left edge" if value == 0 else
+                                "Bottom / right edge" if value == 100 else f"{value}% from top/left")
 
     def choose_output(self):
         filename, _ = QFileDialog.getSaveFileName(self, "Choose a new MP4 path", self.output.text(),

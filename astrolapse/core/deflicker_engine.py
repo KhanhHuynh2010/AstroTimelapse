@@ -284,8 +284,13 @@ def load_corrected_rgb(path, ev, draft_size=None):
 
 
 def load_corrected_preview(path, ev, size=(1600, 1000), raw_settings=None):
-    """Correct at source precision before converting to an 8-bit RGB preview."""
+    """Correct at source precision before converting to an 8-bit RGB preview.
+
+    size None returns the whole frame at source resolution (zoomed viewing).
+    """
     if is_pillow_source(path):
+        if size is None:
+            return load_corrected_rgb(path, ev)
         # The longer side covers either orientation of the preview box.
         image = load_corrected_rgb(path, ev, draft_size=(max(size), max(size)))
         image.thumbnail(size)
@@ -299,5 +304,6 @@ def load_corrected_preview(path, ev, size=(1600, 1000), raw_settings=None):
             display[start:start + rows] = ((pixels[start:start + rows].astype(np.uint32) + 128) // 257).astype(np.uint8)
         pixels = display
     image = Image.fromarray(pixels).convert("RGB")
-    image.thumbnail(size)
+    if size is not None:
+        image.thumbnail(size)
     return image

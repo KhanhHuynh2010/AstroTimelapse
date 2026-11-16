@@ -2,18 +2,36 @@
 
 Updated: 2026-11-16 (Asia/Saigon)
 
-## Render speed-up and interface theme (2026-11-16)
+## Review follow-up: speed, interface, 10-bit, viewer zoom (2026-11-16)
 
-Implemented; automated checks passing: 265 passed, 2 skipped (real-RAW tests).
-See CHANGELOG for the measured render times. Not yet verified by hand in the
-running app on a real display (screenshots were rendered offscreen), and the
-render benchmark used synthetic JPEG frames, not a real sequence.
+Implemented on branch `review-improvements`; automated checks passing:
+289 passed, 2 skipped (real-RAW tests). See CHANGELOG for details and
+measurements.
 
-Open review items, in suggested order: parallel import; fast corrected preview
-while scrubbing; cached chart curves and a model-based Frames table;
-app-level default settings (QSettings); optional 10-bit HEVC output; crop
-position and more resolutions; zoom/pan in the viewer. 16-bit TIFF and RAW
-frames still use the NumPy path and did not get the render speed-up.
+- Faster 8-bit rendering (Pillow-only correction path), parallel import,
+  quick scrubbing preview, cached chart, remembered app settings.
+- Dark theme and tidier main window.
+- 10-bit HEVC output, crop position, more resolutions, quality presets.
+- Viewer zoom/pan with the full-resolution frame loaded when zoomed in.
+
+Verified by execution: the test suite; real FFmpeg renders with h264_amf,
+hevc_amf (8/10-bit) and libx265 (10-bit) inspected with ffprobe. The user
+looked at the new theme in the running app (first milestone only).
+
+Not verified:
+- Everything after the first milestone has not been tried by hand in the
+  running app on a real display (zoom/pan feel, the new dialog controls,
+  remembered window layout); screenshots were rendered offscreen.
+- Benchmarks used synthetic JPEG frames, not a real sequence.
+- hevc_nvenc 10-bit (no NVIDIA GPU on this machine).
+- Playback of 10-bit files in the user's players/devices and in DaVinci Resolve.
+
+Known limitations:
+- 16-bit TIFF and RAW frames still use the NumPy path for 8-bit video and did
+  not get the render speed-up; 10-bit preparation is also NumPy-bound.
+- Playback preview does not show the video crop or crop position.
+- The Frames table is still a QTableWidget (cells are reused, not model-based).
+- "Source size" output depends on the encoder accepting that size.
 
 ## Phase 6a — fast RAW browsing, frame metadata, brightness metric v2
 

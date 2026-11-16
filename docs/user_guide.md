@@ -150,6 +150,32 @@ Application logs are stored in the OS application-local-data directory under
 `AstroLapse`, as `astrolapse.log`. Import warnings are also visible in the UI;
 hover over the warning label for the full list.
 
+## Video options added in the 2026-11 update
+
+- **Resolution**: 1080p, 1440p, 4K, vertical 1080 x 1920 and 2160 x 3840, or
+  the source size (the first frame's dimensions, rounded down to even
+  numbers; very large frames may be refused by a GPU encoder).
+- **Bit depth**: 10-bit is available with H.265 only. It reduces banding in
+  dark skies; some older players and devices cannot play 10-bit HEVC. It was
+  checked with AMD AMF and the CPU encoder; NVIDIA NVENC 10-bit is untested.
+- **Quality**: pick a preset or type the encoder value (lower = better
+  quality, larger file).
+- **Crop position**: with "Fill and crop edges", choose which part of the
+  picture is kept (top/left ... bottom/right) instead of the centre.
+- The dialog proposes a file name that does not exist yet and shows the video
+  length for the chosen frame rate. The last used choices become the defaults
+  for new sequences.
+
+## Viewer zoom
+
+Mouse wheel zooms around the cursor, dragging pans, and a double-click (or the
+Fit / 100% button) switches between fitting the frame and 100%, where one
+source pixel is one screen pixel. While zoomed in, the frame is loaded at full
+resolution; the zoom is kept when you move to another frame.
+
+Shortcuts: Analyze F5, Export Images Ctrl+E, Render Video Ctrl+R, Import Music
+Ctrl+M, Play/Pause Space, previous/next frame Left/Right.
+
 ## Playback and music
 
 - Press **Play** (or Space) to preview the sequence at the video frame rate set in
