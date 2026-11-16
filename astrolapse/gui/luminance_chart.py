@@ -5,6 +5,8 @@ from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
+from . import theme
+
 
 class LuminanceChart(QWidget):
     frame_selected = Signal(int)
@@ -29,7 +31,7 @@ class LuminanceChart(QWidget):
         self.update()
 
     def plot_rect(self):
-        return QRectF(65, 50, max(1, self.width() - 85), max(1, self.height() - 80))
+        return QRectF(56, 34, max(1, self.width() - 72), max(1, self.height() - 60))
 
     def mousePressEvent(self, event):
         rect = self.plot_rect()
@@ -42,9 +44,21 @@ class LuminanceChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.plot_rect()
-        painter.setPen(QColor("#c4cedb"))
-        painter.drawText(10, 18, "Luminance (EV)   Blue: measured   Gold: target")
-        painter.drawText(10, 36, "Green: corrected estimate before clipping   Click to navigate")
+        metrics = painter.fontMetrics()
+        painter.setPen(QColor(theme.MUTED))
+        painter.drawText(12, 20, "Luminance (EV)")
+        # Legend: a colour swatch per curve, right-aligned above the plot.
+        x = rect.right()
+        for name, colour in reversed(list(zip(("Measured", "Target", "Corrected (before clipping)"),
+                                              theme.SERIES))):
+            x -= metrics.horizontalAdvance(name)
+            painter.setPen(QColor(theme.MUTED))
+            painter.drawText(int(x), 20, name)
+            x -= 16
+            painter.setPen(QPen(QColor(colour), 2.5))
+            painter.drawLine(int(x), 16, int(x) + 11, 16)
+            x -= 14
+        painter.setPen(QColor(theme.MUTED))
         if not self.analysis:
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Analyze the sequence to display brightness")
             return
@@ -64,12 +78,15 @@ class LuminanceChart(QWidget):
             return (rect.left() + index / max(count - 1, 1) * rect.width(),
                     rect.bottom() - (math.log2(max(value, 1e-10)) - low) / (high - low) * rect.height())
 
-        painter.setPen(QPen(QColor("#465364"), 1))
         for step in range(4):
             y = rect.top() + step / 3 * rect.height()
+            painter.setPen(QPen(QColor(theme.GRID), 1))
             painter.drawLine(int(rect.left()), int(y), int(rect.right()), int(y))
-            painter.drawText(5, int(y + 4), f"{high - step / 3 * (high - low):.1f}")
-        for curve, color in zip(curves, ("#71b7ff", "#f0c76b", "#76d6a1")):
+            painter.setPen(QColor(theme.MUTED))
+            painter.drawText(QRectF(0, y - 9, rect.left() - 8, 18),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             f"{high - step / 3 * (high - low):.1f}")
+        for curve, color in zip(curves, theme.SERIES):
             path = QPainterPath()
             connected = False
             painter.setPen(QPen(QColor(color), 1.8))
@@ -87,7 +104,10 @@ class LuminanceChart(QWidget):
                 connected = True
             painter.drawPath(path)
         x = point(self.current, 1)[0]
-        painter.setPen(QPen(QColor("#eeeeee"), 1, Qt.PenStyle.DashLine))
+        painter.setPen(QPen(QColor(theme.TEXT), 1, Qt.PenStyle.DashLine))
         painter.drawLine(int(x), int(rect.top()), int(x), int(rect.bottom()))
-        painter.drawText(int(rect.left()), self.height() - 6, "1")
-        painter.drawText(int(rect.right()) - 35, self.height() - 6, str(count))
+        painter.setPen(QColor(theme.MUTED))
+        labels = QRectF(rect.left(), rect.bottom() + 4, rect.width(), 18)
+        painter.drawText(labels, Qt.AlignmentFlag.AlignLeft, "Frame 1")
+        painter.drawText(labels, Qt.AlignmentFlag.AlignRight, str(count))
+        painter.drawText(labels, Qt.AlignmentFlag.AlignHCenter, "Click to jump to a frame")

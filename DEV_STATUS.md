@@ -1,6 +1,19 @@
 # AstroLapse development status
 
-Updated: 2026-11-08 (Asia/Saigon)
+Updated: 2026-11-16 (Asia/Saigon)
+
+## Render speed-up and interface theme (2026-11-16)
+
+Implemented; automated checks passing: 265 passed, 2 skipped (real-RAW tests).
+See CHANGELOG for the measured render times. Not yet verified by hand in the
+running app on a real display (screenshots were rendered offscreen), and the
+render benchmark used synthetic JPEG frames, not a real sequence.
+
+Open review items, in suggested order: parallel import; fast corrected preview
+while scrubbing; cached chart curves and a model-based Frames table;
+app-level default settings (QSettings); optional 10-bit HEVC output; crop
+position and more resolutions; zoom/pan in the viewer. 16-bit TIFF and RAW
+frames still use the NumPy path and did not get the render speed-up.
 
 ## Phase 6a — fast RAW browsing, frame metadata, brightness metric v2
 

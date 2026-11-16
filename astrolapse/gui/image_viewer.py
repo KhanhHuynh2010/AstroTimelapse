@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QLabel
 class ImageViewer(QLabel):
     def __init__(self):
         super().__init__("Import an image folder to begin")
+        self.setObjectName("viewer")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(320, 240)
         self.image = QPixmap()

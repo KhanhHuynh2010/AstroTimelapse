@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QCheckBox, QLabel, QSlider,
 from PySide6.QtCore import Qt
 
 from astrolapse.core.deflicker_engine import DeflickerSettings
+from .theme import section_title
 
 
 class DeflickerPanel(QWidget):
@@ -13,10 +14,15 @@ class DeflickerPanel(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumWidth(190)
-        self.setMaximumWidth(250)
+        self.setObjectName("sidePanel")
+        # A plain QWidget subclass only paints a stylesheet background with this.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMinimumWidth(220)
+        self.setMaximumWidth(300)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Deflicker"))
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+        layout.addWidget(section_title("Deflicker"))
         self.enabled = QCheckBox("Enable Deflicker")
         self.enabled.setChecked(True)
         layout.addWidget(self.enabled)
@@ -25,28 +31,34 @@ class DeflickerPanel(QWidget):
         self.strength = QSlider(Qt.Orientation.Horizontal)
         self.strength.setRange(0, 100)
         self.strength.setValue(100)
+        self.strength.setToolTip("How much of the calculated correction is applied")
         layout.addWidget(self.strength)
-        layout.addWidget(QLabel("Correction limit (EV)"))
+        layout.addWidget(QLabel("Correction limit"))
         self.ev_limit = QDoubleSpinBox()
         self.ev_limit.setRange(0, 10)
         self.ev_limit.setSingleStep(0.25)
         self.ev_limit.setValue(2)
+        self.ev_limit.setSuffix(" EV")
+        self.ev_limit.setToolTip("Largest exposure change applied to any frame")
         layout.addWidget(self.ev_limit)
-        layout.addWidget(QLabel("Preview"))
+        self.reset = QPushButton("Reset Settings")
+        layout.addWidget(self.reset)
+        layout.addSpacing(12)
+        layout.addWidget(section_title("Preview"))
         self.mode = QComboBox()
         self.mode.addItems(["Original", "Corrected"])
         layout.addWidget(self.mode)
         self.ev_label = QLabel("Analyze to calculate correction")
+        self.ev_label.setObjectName("valueLabel")
         self.ev_label.setWordWrap(True)
         layout.addWidget(self.ev_label)
-        self.reset = QPushButton("Reset Settings")
-        layout.addWidget(self.reset)
+        layout.addStretch()
         note = QLabel("Images must be sRGB: untagged, or with an embedded sRGB profile (Lightroom/Photoshop "
                       "sRGB exports). Adobe RGB/ProPhoto/P3 are rejected. "
                       "Positive EV can clip highlights; inspect before exporting.")
+        note.setObjectName("mutedLabel")
         note.setWordWrap(True)
         layout.addWidget(note)
-        layout.addStretch()
         self.enabled.toggled.connect(lambda checked: self.settings_changed.emit())
         self.strength.valueChanged.connect(self._strength_changed)
         self.ev_limit.valueChanged.connect(lambda value: self.settings_changed.emit())

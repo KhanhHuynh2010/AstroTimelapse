@@ -17,7 +17,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from astrolapse.core.deflicker_engine import (
-    DeflickerSettings, apply_exposure, calculate_corrections, load_source,
+    DeflickerSettings, apply_exposure, calculate_corrections, is_pillow_source,
+    load_corrected_rgb, load_source,
 )
 from astrolapse.core.luminance_analyzer import Analysis, source_signature
 from astrolapse.core.sequence_manager import Cancelled
@@ -239,6 +240,11 @@ def _encoder_candidates(settings, capabilities):
     return candidates
 
 
+def _encoder_threads():
+    """CPU encoder threads: most of the machine, leaving room for the GUI and frame preparation."""
+    return max(4, min(16, (os.cpu_count() or 4) - 2))
+
+
 def _command(executable, output, settings, encoder, frame_count):
     width, height = settings.dimensions
     command = [executable, "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin",
@@ -270,9 +276,10 @@ def _command(executable, output, settings, encoder, frame_count):
         if encoder == "h264_amf":
             command += ["-qp_b", qp]
     else:
-        command += ["-preset", "medium", "-crf", str(settings.quality), "-threads", "4"]
+        threads = _encoder_threads()
+        command += ["-preset", "medium", "-crf", str(settings.quality), "-threads", str(threads)]
         if encoder == "libx265":
-            command += ["-x265-params", "pools=4:frame-threads=2:log-level=error"]
+            command += ["-x265-params", f"pools={threads}:log-level=error"]
     if settings.codec == "h265":
         command += ["-tag:v", "hvc1"]
     if settings.audio_path:
@@ -295,17 +302,20 @@ def _command(executable, output, settings, encoder, frame_count):
 
 def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None):
     """Correct source precision, then quantize/fit a single RGB24 video frame."""
-    decoded = (load_source(source, raw_settings=raw_settings, cancel=cancel) if is_raw(source)
-               else load_source(source))
-    pixels = apply_exposure(decoded.pixels, ev)
-    if pixels.dtype.itemsize == 2:
-        display = np.empty(pixels.shape, dtype=np.uint8)
-        rows = max(1, 1_048_576 // int(np.prod(pixels.shape[1:])))
-        for start in range(0, len(pixels), rows):
-            block = pixels[start:start + rows].astype(np.uint32)
-            display[start:start + rows] = ((block + 128) // 257).astype(np.uint8)
-        pixels = display
-    image = Image.fromarray(pixels).convert("RGB")
+    if is_pillow_source(source):
+        image = load_corrected_rgb(source, ev)
+    else:
+        decoded = (load_source(source, raw_settings=raw_settings, cancel=cancel) if is_raw(source)
+                   else load_source(source))
+        pixels = apply_exposure(decoded.pixels, ev)
+        if pixels.dtype.itemsize == 2:
+            display = np.empty(pixels.shape, dtype=np.uint8)
+            rows = max(1, 1_048_576 // int(np.prod(pixels.shape[1:])))
+            for start in range(0, len(pixels), rows):
+                block = pixels[start:start + rows].astype(np.uint32)
+                display[start:start + rows] = ((block + 128) // 257).astype(np.uint8)
+            pixels = display
+        image = Image.fromarray(pixels).convert("RGB")
     if fit == "crop":
         return ImageOps.fit(image, dimensions, method=Image.Resampling.LANCZOS).tobytes()
     fitted = ImageOps.contain(image, dimensions, method=Image.Resampling.LANCZOS)
@@ -316,14 +326,17 @@ def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None):
 
 # Parallel frame preparation: Pillow/NumPy release the GIL in JPEG decode,
 # LUT indexing and LANCZOS resampling. RAW frames are far larger in memory
-# (16-bit full resolution), so fewer are prepared at once.
-_PREPARE_WORKERS = 4
+# (16-bit full resolution), so fewer are prepared at once. A CPU encoder needs
+# the cores itself, so it keeps the smaller pool.
+_PREPARE_WORKERS = 8
+_CPU_ENCODE_PREPARE_WORKERS = 4
 _RAW_PREPARE_WORKERS = 2
 
 
-def _prepare_limits(sources):
+def _prepare_limits(sources, hardware_encoder=True):
     """Return (pool workers, frames submitted ahead of the writer, including the next one)."""
-    limit = _RAW_PREPARE_WORKERS if any(is_raw(source) for source in sources) else _PREPARE_WORKERS
+    limit = (_RAW_PREPARE_WORKERS if any(is_raw(source) for source in sources) else
+             _PREPARE_WORKERS if hardware_encoder else _CPU_ENCODE_PREPARE_WORKERS)
     workers = max(1, min(limit, (os.cpu_count() or 2) - 1, len(sources)))
     return workers, workers + 2
 
@@ -366,7 +379,7 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
         return frame
 
     def write_frames():
-        workers, in_flight = _prepare_limits(sources)
+        workers, in_flight = _prepare_limits(sources, is_hardware_encoder(encoder))
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="AstroLapse video frame")
         pending = deque()
         submitted = 0

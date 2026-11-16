@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
 
 from astrolapse.core.sequence_manager import Cancelled
 from astrolapse.export.video_encoder import (
-    AUDIO_EXTENSIONS, AUDIO_FADE_SECONDS, MAX_FPS, MIN_FPS, VideoSettings, detect_capabilities,
+    AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings, detect_capabilities,
 )
 
 log = logging.getLogger(__name__)
@@ -38,6 +38,16 @@ class EncoderDetectionWorker(QThread):
             self.error.emit(str(error))
 
 
+def unused_path(path):
+    """Return path, or path with a -002, -003… suffix when it already exists."""
+    path = Path(path)
+    candidate, number = path, 2
+    while os.path.lexists(candidate) and number < 10000:
+        candidate = path.with_name(f"{path.stem}-{number:03d}{path.suffix}")
+        number += 1
+    return candidate
+
+
 class VideoRenderDialog(QDialog):
     def __init__(self, folder, settings, parent=None):
         super().__init__(parent)
@@ -53,7 +63,7 @@ class VideoRenderDialog(QDialog):
         self.form_widget = QWidget()
         form = QFormLayout(self.form_widget)
         destination = QHBoxLayout()
-        self.output = QLineEdit(str(Path(folder).parent / "AstroLapse.mp4"))
+        self.output = QLineEdit(str(unused_path(Path(folder).parent / "AstroLapse.mp4")))
         destination.addWidget(self.output)
         output_browse = QPushButton("Browse…")
         output_browse.clicked.connect(self.choose_output)
@@ -119,8 +129,8 @@ class VideoRenderDialog(QDialog):
         layout.addWidget(self.capabilities)
         quality_note = QLabel("Quality uses CPU CRF, NVENC CQ or AMF QP; values are approximate across encoders. "
                               "Video output is 8-bit with 4:2:0 chroma subsampling. "
-                              f"Music is encoded as AAC, cut to the video length with a {AUDIO_FADE_SECONDS:g} s "
-                              "fade-out; shorter music ends in silence.")
+                              "Music is encoded as AAC and cut to the video length with the start and fades "
+                              "set in the Music tab; shorter music ends in silence.")
         quality_note.setWordWrap(True)
         layout.addWidget(quality_note)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)

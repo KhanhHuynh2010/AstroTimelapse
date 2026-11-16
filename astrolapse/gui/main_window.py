@@ -8,7 +8,8 @@ from PySide6.QtCore import QThread, Signal, Qt, QSize, QStandardPaths, QTimer
 from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QSlider, QFileDialog, QMessageBox, QProgressBar, QSpinBox, QTabWidget, QDoubleSpinBox)
+    QSlider, QFileDialog, QMessageBox, QProgressBar, QSizePolicy, QSpinBox, QTabWidget,
+    QDoubleSpinBox)
 
 from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
@@ -32,6 +33,7 @@ from .export_dialog import ImageExportDialog
 from .video_dialog import VideoRenderDialog
 from .raw_dialog import RawSettingsDialog
 from .app_icon import apply_app_icon, set_windows_app_id
+from .theme import apply_theme, section_title
 
 log = logging.getLogger(__name__)
 
@@ -239,69 +241,104 @@ class MainWindow(QMainWindow):
         self.thumbnails = []
         # "export" or "render": open that dialog once a requested analysis completes.
         self.after_analysis = None
+        apply_theme()
         toolbar = self.addToolBar("Project")
         toolbar.setMovable(False)
-        self.actions = []
-        for title, callback, shortcut in [
-            ("New Project", self.new_project, QKeySequence.StandardKey.New),
-            ("Open Project", self.open_project, QKeySequence.StandardKey.Open),
-            ("Import Images", self.import_folder, "Ctrl+I"),
-            ("Save Project", self.save, QKeySequence.StandardKey.Save)]:
+        toolbar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+
+        def make_action(title, callback, shortcut, tip):
             action = QAction(title, self)
-            action.setShortcut(shortcut)
+            if shortcut:
+                action.setShortcut(shortcut)
+                tip += f" ({QKeySequence(shortcut).toString(QKeySequence.SequenceFormat.NativeText)})"
+            action.setToolTip(tip)
             action.triggered.connect(callback)
-            toolbar.addAction(action)
-            self.actions.append(action)
-        self.analyze_action = QAction("Analyze", self)
-        self.analyze_action.triggered.connect(lambda: self.start_analysis())
-        toolbar.addAction(self.analyze_action)
-        self.export_action = QAction("Export Images", self)
-        self.export_action.triggered.connect(self.export_images)
-        toolbar.addAction(self.export_action)
-        self.render_action = QAction("Render Video", self)
-        self.render_action.triggered.connect(self.render_images)
-        toolbar.addAction(self.render_action)
-        self.music_action = QAction("Import Music", self)
-        self.music_action.triggered.connect(self.import_music)
-        toolbar.addAction(self.music_action)
-        self.raw_action = QAction("RAW Settings", self)
-        self.raw_action.triggered.connect(self.edit_raw_settings)
-        toolbar.addAction(self.raw_action)
+            return action
+
+        # self.actions keeps New, Open, Import, Save in this order (index 3 is Save).
+        self.actions = [
+            make_action("New", self.new_project, QKeySequence.StandardKey.New, "Start a new project"),
+            make_action("Open", self.open_project, QKeySequence.StandardKey.Open, "Open a saved project"),
+            make_action("Import Images", self.import_folder, "Ctrl+I", "Import a folder of images"),
+            make_action("Save", self.save, QKeySequence.StandardKey.Save, "Save the project")]
+        self.analyze_action = make_action("Analyze", lambda: self.start_analysis(), "F5",
+                                          "Measure the brightness of every frame")
+        self.export_action = make_action("Export Images", self.export_images, "Ctrl+E",
+                                         "Export the corrected frames as TIFF or JPEG")
+        self.render_action = make_action("Render Video", self.render_images, "Ctrl+R",
+                                         "Render the corrected sequence to an MP4 video")
+        self.music_action = make_action("Import Music", self.import_music, "Ctrl+M",
+                                        "Add a soundtrack to the video")
+        self.raw_action = make_action("RAW Settings", self.edit_raw_settings, None,
+                                      "RAW development settings")
+        new_action, open_action, import_action, save_action = self.actions
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        for entry in (new_action, open_action, save_action, None, import_action, self.music_action,
+                      self.raw_action, None, self.analyze_action, spacer, self.export_action,
+                      self.render_action):
+            if entry is None:
+                toolbar.addSeparator()
+            elif isinstance(entry, QWidget):
+                toolbar.addWidget(entry)
+            else:
+                toolbar.addAction(entry)
+        toolbar.widgetForAction(self.render_action).setObjectName("primaryAction")
         splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(1)
         left = QWidget()
+        left.setObjectName("sidePanel")
         left.setMinimumWidth(240)
         left.setMaximumWidth(420)
         layout = QVBoxLayout(left)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
         self.info = QLabel("No sequence loaded")
         self.info.setWordWrap(True)
         self.warnings = QLabel()
+        self.warnings.setObjectName("warningLabel")
         self.warnings.setWordWrap(True)
         self.browser = QListWidget()
         self.browser.setIconSize(QSize(128, 80))
         self.browser.setUniformItemSizes(True)
         self.browser.currentRowChanged.connect(self.navigate)
+        layout.addWidget(section_title("Sequence"))
         layout.addWidget(self.info)
         layout.addWidget(self.warnings)
-        layout.addWidget(self.browser)
+        layout.addWidget(section_title("Frames"))
+        layout.addWidget(self.browser, 1)
         right = QWidget()
         content = QVBoxLayout(right)
+        content.setContentsMargins(12, 12, 12, 8)
+        content.setSpacing(8)
         self.viewer = ImageViewer()
         content.addWidget(self.viewer, 1)
         self.preview_source = QLabel()
+        self.preview_source.setObjectName("mutedLabel")
         self.preview_source.setWordWrap(True)
         content.addWidget(self.preview_source)
         navigation = QHBoxLayout()
-        self.previous = QPushButton("Previous")
-        self.next = QPushButton("Next")
+        navigation.setSpacing(8)
+        self.previous = QPushButton("◀")
+        self.next = QPushButton("▶")
+        self.previous.setToolTip("Previous frame (Left)")
+        self.next.setToolTip("Next frame (Right)")
+        for button in (self.previous, self.next):
+            button.setFixedWidth(40)
         self.previous.clicked.connect(lambda: self.navigate(self.current - 1))
         self.next.clicked.connect(lambda: self.navigate(self.current + 1))
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.valueChanged.connect(self.navigate)
         self.frame_label = QLabel("0 / 0")
+        self.frame_label.setObjectName("valueLabel")
         self.play_button = QPushButton("Play")
+        self.play_button.setObjectName("primaryButton")
+        self.play_button.setMinimumWidth(76)
         self.play_button.setToolTip("Play the sequence at the video frame rate (Space)")
         self.play_button.clicked.connect(self.toggle_playback)
         self.music_label = QLabel()
+        self.music_label.setObjectName("mutedLabel")
         self.speed = QSpinBox()
         self.speed.setRange(MIN_FPS, MAX_FPS)
         self.speed.setSuffix(" FPS")
@@ -313,21 +350,26 @@ class MainWindow(QMainWindow):
         self.playback.frame_ready.connect(self.show_playback_frame)
         self.playback.finished.connect(self.playback_finished)
         self.playback.music_error.connect(lambda message: self.statusBar().showMessage(message, 15000))
-        for widget in (self.play_button, self.speed, self.previous, self.slider, self.next, self.frame_label,
-                       self.music_label):
-            navigation.addWidget(widget)
+        for widget in (self.play_button, self.previous, self.slider, self.next, self.frame_label,
+                       self.speed):
+            navigation.addWidget(widget, 1 if widget is self.slider else 0)
         content.addLayout(navigation)
         analysis_controls = QHBoxLayout()
-        analysis_controls.addWidget(QLabel("Smoothing window (frames):"))
+        analysis_controls.setSpacing(8)
+        smoothing_label = QLabel("Smoothing window")
+        smoothing_label.setObjectName("mutedLabel")
+        analysis_controls.addWidget(smoothing_label)
         self.smoothing = QSpinBox()
         self.smoothing.setRange(3, 501)
         self.smoothing.setSingleStep(2)
         self.smoothing.setValue(21)
+        self.smoothing.setSuffix(" frames")
+        self.smoothing.setToolTip("How many neighbouring frames shape the target brightness curve. "
+                                  "Larger is smoother; must be odd.")
         self.smoothing.editingFinished.connect(self.smoothing_changed)
         analysis_controls.addWidget(self.smoothing)
-        analysis_note = QLabel("Images must be sRGB (untagged or with an embedded sRGB profile).")
-        analysis_note.setWordWrap(True)
-        analysis_controls.addWidget(analysis_note, 1)
+        analysis_controls.addStretch(1)
+        analysis_controls.addWidget(self.music_label)
         content.addLayout(analysis_controls)
         self.chart = LuminanceChart()
         self.chart.frame_selected.connect(self.navigate)
@@ -339,6 +381,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.build_music_tab(), "Music")
         content.addWidget(self.tabs)
         self.analysis_info = QLabel("No analysis yet")
+        self.analysis_info.setObjectName("mutedLabel")
         self.analysis_info.setWordWrap(True)
         content.addWidget(self.analysis_info)
         self.deflicker = DeflickerPanel()
@@ -347,9 +390,10 @@ class MainWindow(QMainWindow):
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.addWidget(self.deflicker)
-        splitter.setSizes([260, 740, 200])
+        splitter.setSizes([270, 760, 250])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
         self.setCentralWidget(splitter)
         self.progress = QProgressBar()
         self.progress.hide()
@@ -367,9 +411,6 @@ class MainWindow(QMainWindow):
         play_action.setShortcut(QKeySequence(Qt.Key.Key_Space))
         play_action.triggered.connect(self.toggle_playback)
         self.addAction(play_action)
-        self.setStyleSheet("QWidget { background: #20242b; color: #e6e9ee; } "
-                           "QPushButton, QToolBar { background: #303844; padding: 7px; } "
-                           "QListWidget::item:selected { background: #365c87; }")
         self.update_controls()
 
     def update_controls(self):
@@ -424,6 +465,7 @@ class MainWindow(QMainWindow):
         self.browser.clear()
         self.slider.setRange(0, 0)
         self.info.setText("No sequence loaded")
+        self.info.setToolTip("")
         self.warnings.clear()
         self.frame_label.setText("0 / 0")
         self.viewer.message("Import an image folder to begin")
@@ -525,8 +567,10 @@ class MainWindow(QMainWindow):
         self.slider.blockSignals(False)
         formats = ", ".join(sorted({Path(p).suffix.upper() for p in sequence.frames}))
         sizes = ", ".join(f"{w}×{h}" for w, h in sorted(set(sequence.sizes)))
-        self.info.setText(f"{sequence.folder}\n{len(sequence.frames)} frames | {formats}\n"
-                          f"{Path(sequence.frames[0]).name} → {Path(sequence.frames[-1]).name}\n{sizes}")
+        # The folder name is enough at a glance; the full path is in the tooltip.
+        self.info.setText(f"{Path(sequence.folder).name}\n{len(sequence.frames)} frames  ·  {formats}  ·  {sizes}\n"
+                          f"{Path(sequence.frames[0]).name} → {Path(sequence.frames[-1]).name}")
+        self.info.setToolTip(sequence.folder)
         self.warnings.setText("\n".join(sequence.warnings[:6]) +
                               (f"\n… {len(sequence.warnings)} warnings total" if len(sequence.warnings) > 6 else ""))
         self.warnings.setToolTip("\n".join(sequence.warnings))
@@ -823,8 +867,8 @@ class MainWindow(QMainWindow):
         self.stop_playback()
         if not self.sequence or not 0 <= index < len(self.sequence.frames):
             return
-        if self.current != index:
-            self.dirty = True
+        # Browsing is not an edit: the frame position is saved with the project
+        # but changing it alone never prompts to save.
         self.current = index
         self.slider.blockSignals(True)
         self.slider.setValue(index)

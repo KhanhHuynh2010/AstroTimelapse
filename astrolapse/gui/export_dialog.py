@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
     QFileDialog, QMessageBox)
 
 from astrolapse.export.image_exporter import ExportSettings
+from .video_dialog import unused_path
 
 
 class ImageExportDialog(QDialog):
@@ -20,7 +21,7 @@ class ImageExportDialog(QDialog):
         layout.addWidget(note)
         form = QFormLayout()
         destination = QHBoxLayout()
-        self.folder = QLineEdit(str(Path(folder).parent / "AstroLapse-export"))
+        self.folder = QLineEdit(str(unused_path(Path(folder).parent / "AstroLapse-export")))
         destination.addWidget(self.folder)
         browse = QPushButton("Choose parent…")
         browse.clicked.connect(self.choose_parent)
@@ -47,7 +48,7 @@ class ImageExportDialog(QDialog):
         parent = QFileDialog.getExistingDirectory(self, "Choose parent for the new output folder",
                                                   str(Path(self.folder.text()).parent))
         if parent:
-            self.folder.setText(str(Path(parent) / "AstroLapse-export"))
+            self.folder.setText(str(unused_path(Path(parent) / "AstroLapse-export")))
 
     def accept(self):
         path = Path(self.folder.text().strip())

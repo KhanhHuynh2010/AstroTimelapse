@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — faster 8-bit rendering and new interface theme (2026-11-16)
+
+- 8-bit JPEG/PNG frames are corrected inside Pillow (decode, lookup table,
+  orientation) instead of through NumPy copies, which held the GIL and kept
+  parallel frame preparation from scaling. Output bytes are identical to the
+  reference path (tests/test_fast_path.py). Up to 8 frames are prepared at
+  once for GPU encoders; CPU encoders use up to 16 threads instead of 4.
+  60 synthetic 4096x2731 JPEG frames to 4K H.264 on this machine: h264_amf
+  12.6 s -> 5.5 s, libx264 21.3 s -> 8.6 s.
+- New dark theme (astrolapse/gui/theme.py: Fusion style, palette, stylesheet)
+  and a tidier main window: grouped toolbar with Render Video as the primary
+  action, section headings, restyled chart legend/axes, compact sequence
+  summary (full folder path in its tooltip).
+- Shortcuts: Analyze F5, Export Images Ctrl+E, Render Video Ctrl+R, Import
+  Music Ctrl+M.
+- Render and export dialogs propose an unused name (AstroLapse-002.mp4, …)
+  instead of one that is rejected because it already exists.
+- Browsing frames no longer marks the project as modified.
+- Fix: the render dialog described a fixed 2 s music fade-out.
+
 ## Unreleased — soundtrack editor and app icon (2026-11-09)
 
 - Music tab with the song's waveform (FFmpeg-decoded peaks) and a highlighted
