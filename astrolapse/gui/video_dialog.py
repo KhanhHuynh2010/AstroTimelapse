@@ -7,7 +7,7 @@ from threading import Event
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QSpinBox, QDialogButtonBox,
-    QFileDialog, QMessageBox, QWidget)
+    QFileDialog, QMessageBox, QSlider, QWidget)
 
 from astrolapse.core.sequence_manager import Cancelled
 from astrolapse.export.video_encoder import (
@@ -48,12 +48,18 @@ def unused_path(path):
     return candidate
 
 
+# Encoder quality values (CRF / CQ / QP); approximate across encoders.
+QUALITY_PRESETS = (("Highest — largest file (14)", 14), ("High (18)", 18), ("Standard (20)", 20),
+                   ("Smaller file (24)", 24), ("Smallest (28)", 28))
+
+
 class VideoRenderDialog(QDialog):
-    def __init__(self, folder, settings, parent=None):
+    def __init__(self, folder, settings, parent=None, frame_count=0):
         super().__init__(parent)
         self.setWindowTitle("Render timelapse video")
-        self.resize(650, 540)
+        self.resize(680, 640)
         self.initial = settings
+        self.frame_count = frame_count
         self.detection_worker = None
         layout = QVBoxLayout(self)
         note = QLabel("Render every analyzed frame into a new MP4. Existing files are never overwritten. "
@@ -70,21 +76,42 @@ class VideoRenderDialog(QDialog):
         destination.addWidget(output_browse)
         form.addRow("New MP4 file", destination)
         self.resolution = QComboBox()
-        self.resolution.addItem("1080p — 1920 × 1080", "1080p")
-        self.resolution.addItem("4K UHD — 3840 × 2160", "4k")
+        for title, value in (("1080p — 1920 × 1080", "1080p"), ("1440p — 2560 × 1440", "1440p"),
+                             ("4K UHD — 3840 × 2160", "4k"), ("Vertical 1080 × 1920", "1080p-vertical"),
+                             ("Vertical 4K — 2160 × 3840", "4k-vertical"),
+                             ("Source size (first frame)", "source")):
+            self.resolution.addItem(title, value)
         self.resolution.setCurrentIndex(self.resolution.findData(settings.resolution))
+        self.resolution.setToolTip("Source size uses the first frame's own dimensions. Very large frames "
+                                   "can exceed what a GPU encoder accepts; Auto then falls back to CPU.")
         form.addRow("Resolution", self.resolution)
         self.fps = QSpinBox()
         self.fps.setRange(MIN_FPS, MAX_FPS)
         self.fps.setSuffix(" FPS")
         self.fps.setValue(settings.fps)
         self.fps.setToolTip("Common rates: 24, 25, 30, 60. Lower values make the timelapse slower.")
-        form.addRow("Frame rate", self.fps)
+        self.length = QLabel()
+        self.length.setObjectName("mutedLabel")
+        rate = QHBoxLayout()
+        rate.addWidget(self.fps)
+        rate.addWidget(self.length, 1)
+        form.addRow("Frame rate", rate)
+        self.fps.valueChanged.connect(self.update_length)
+        self.update_length()
         self.codec = QComboBox()
-        self.codec.addItem("H.264", "h264")
+        self.codec.addItem("H.264 (most compatible)", "h264")
         self.codec.addItem("H.265 / HEVC (if available)", "h265")
         self.codec.setCurrentIndex(self.codec.findData(settings.codec))
         form.addRow("Codec", self.codec)
+        self.bit_depth = QComboBox()
+        self.bit_depth.addItem("8-bit", 8)
+        self.bit_depth.addItem("10-bit — smoother dark gradients (H.265 only)", 10)
+        self.bit_depth.setCurrentIndex(self.bit_depth.findData(settings.bit_depth))
+        self.bit_depth.setToolTip("10-bit HEVC reduces banding in night skies. Older players and some "
+                                  "phones or TVs cannot play it; NVIDIA 10-bit output is untested.")
+        form.addRow("Bit depth", self.bit_depth)
+        self.codec.currentIndexChanged.connect(self.codec_changed)
+        self.codec_changed()
         self.hardware = QComboBox()
         for title, value in (("Auto (GPU if it works, else CPU)", "auto"), ("NVIDIA NVENC", "nvenc"),
                              ("AMD AMF (Radeon)", "amf"), ("CPU", "cpu")):
@@ -94,12 +121,38 @@ class VideoRenderDialog(QDialog):
         self.quality = QSpinBox()
         self.quality.setRange(0, 51)
         self.quality.setValue(settings.quality)
-        form.addRow("Quality (lower = higher)", self.quality)
+        self.quality.setToolTip("Encoder quality value: lower is better quality and a larger file.")
+        self.quality_preset = QComboBox()
+        for title, value in QUALITY_PRESETS:
+            self.quality_preset.addItem(title, value)
+        self.quality_preset.addItem("Custom", None)
+        quality = QHBoxLayout()
+        quality.addWidget(self.quality_preset, 1)
+        quality.addWidget(self.quality)
+        form.addRow("Quality", quality)
+        self.quality_preset.activated.connect(self.preset_chosen)
+        self.quality.valueChanged.connect(self.quality_changed)
+        self.quality_changed(settings.quality)
         self.fit = QComboBox()
         self.fit.addItem("Fit with black padding", "pad")
         self.fit.addItem("Fill and crop edges", "crop")
         self.fit.setCurrentIndex(self.fit.findData(settings.fit))
         form.addRow("Aspect ratio", self.fit)
+        self.crop_position = QSlider(Qt.Orientation.Horizontal)
+        self.crop_position.setRange(0, 100)
+        self.crop_position.setValue(round(settings.crop_position * 100))
+        self.crop_position.setToolTip("Which part of the picture is kept when cropping: left end keeps the "
+                                      "top (or left) edge, right end keeps the bottom (or right) edge.")
+        self.crop_label = QLabel()
+        self.crop_label.setObjectName("mutedLabel")
+        self.crop_label.setMinimumWidth(96)
+        crop = QHBoxLayout()
+        crop.addWidget(self.crop_position, 1)
+        crop.addWidget(self.crop_label)
+        form.addRow("Crop position", crop)
+        self.crop_position.valueChanged.connect(self.crop_changed)
+        self.fit.currentIndexChanged.connect(self.crop_changed)
+        self.crop_changed()
         executable = QHBoxLayout()
         self.ffmpeg_path = QLineEdit(settings.ffmpeg_path)
         self.ffmpeg_path.setPlaceholderText("Blank: find ffmpeg on PATH")
@@ -128,7 +181,7 @@ class VideoRenderDialog(QDialog):
         self.capabilities.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.capabilities)
         quality_note = QLabel("Quality uses CPU CRF, NVENC CQ or AMF QP; values are approximate across encoders. "
-                              "Video output is 8-bit with 4:2:0 chroma subsampling. "
+                              "Video output uses 4:2:0 chroma subsampling. "
                               "Music is encoded as AAC and cut to the video length with the start and fades "
                               "set in the Music tab; shorter music ends in silence.")
         quality_note.setWordWrap(True)
@@ -138,6 +191,34 @@ class VideoRenderDialog(QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+
+    def update_length(self):
+        if self.frame_count:
+            seconds = self.frame_count / self.fps.value()
+            self.length.setText(f"{self.frame_count} frames → {int(seconds // 60)}:{seconds % 60:04.1f} of video")
+
+    def codec_changed(self):
+        # 10-bit exists only for H.265; H.264 always renders 8-bit.
+        hevc = self.codec.currentData() == "h265"
+        if not hevc:
+            self.bit_depth.setCurrentIndex(self.bit_depth.findData(8))
+        self.bit_depth.setEnabled(hevc)
+
+    def preset_chosen(self, index):
+        value = self.quality_preset.itemData(index)
+        if value is not None:
+            self.quality.setValue(value)
+
+    def quality_changed(self, value):
+        index = self.quality_preset.findData(value)
+        self.quality_preset.setCurrentIndex(index if index >= 0 else self.quality_preset.count() - 1)
+
+    def crop_changed(self):
+        cropping = self.fit.currentData() == "crop"
+        self.crop_position.setEnabled(cropping)
+        value = self.crop_position.value()
+        self.crop_label.setText("Centre" if value == 50 else
+                                f"{100 - value}% top/left" if value < 50 else f"{value}% bottom/right")
 
     def choose_output(self):
         filename, _ = QFileDialog.getSaveFileName(self, "Choose a new MP4 path", self.output.text(),
@@ -201,7 +282,8 @@ class VideoRenderDialog(QDialog):
             codec=self.codec.currentData(), hardware=self.hardware.currentData(),
             quality=self.quality.value(), fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip(),
             audio_path=audio_path, audio_start=self.initial.audio_start if same_song else 0.0,
-            audio_fade_in=self.initial.audio_fade_in, audio_fade_out=self.initial.audio_fade_out)
+            audio_fade_in=self.initial.audio_fade_in, audio_fade_out=self.initial.audio_fade_out,
+            bit_depth=self.bit_depth.currentData(), crop_position=self.crop_position.value() / 100)
 
     def destination(self):
         return Path(self.output.text().strip())

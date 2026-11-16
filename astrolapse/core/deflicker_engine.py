@@ -144,6 +144,21 @@ def exposure_lut_8bit(ev):
     return _exposure_reference(np.arange(256, dtype=np.uint8).reshape(1, 256), ev)[0]
 
 
+def exposure_lut_8_to_16(ev):
+    """256-entry table mapping 8-bit sRGB codes to corrected 16-bit sRGB codes.
+
+    The reference formula with a 16-bit result, for 10-bit video from 8-bit
+    sources: the correction itself then adds no 8-bit rounding. Zero EV is
+    the exact 8-to-16-bit expansion (code * 257).
+    """
+    _validate_ev(ev)
+    values = np.arange(256, dtype=np.float64) / 255
+    linear = np.where(values <= 0.04045, values / 12.92, ((values + 0.055) / 1.055) ** 2.4)
+    linear = np.clip(linear * 2.0 ** ev, 0, 1)
+    encoded = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
+    return np.rint(np.clip(encoded, 0, 1) * 65535).astype(np.uint16)
+
+
 @dataclass
 class DecodedImage:
     pixels: np.ndarray

@@ -218,7 +218,8 @@ class VideoWorker(QThread):
 
 
 # Video choices remembered between projects; music belongs to one project.
-_VIDEO_DEFAULT_KEYS = ("resolution", "fps", "codec", "hardware", "quality", "fit", "ffmpeg_path")
+_VIDEO_DEFAULT_KEYS = ("resolution", "fps", "codec", "hardware", "quality", "fit", "ffmpeg_path",
+                       "bit_depth")
 
 
 class MainWindow(QMainWindow):
@@ -839,7 +840,8 @@ class MainWindow(QMainWindow):
     def render_images(self):
         if not self.ensure_analysis("render"):
             return
-        dialog = VideoRenderDialog(self.sequence.folder, self.sequence.video_settings, self)
+        dialog = VideoRenderDialog(self.sequence.folder, self.sequence.video_settings, self,
+                                   frame_count=len(self.sequence.frames))
         if dialog.exec():
             self.start_video_render(dialog.destination(), dialog.settings())
             self.update_music_label()

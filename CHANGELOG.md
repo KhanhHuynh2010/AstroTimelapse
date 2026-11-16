@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — 10-bit HEVC, crop position, more resolutions (2026-11-16)
+
+- Optional 10-bit H.265 output (HEVC Main 10). Frames are piped to FFmpeg as
+  16-bit RGB: 16-bit TIFF/RAW keep their precision and 8-bit sources are
+  corrected into 16-bit. Checked on this machine (FFmpeg 8.1.1, Radeon
+  RX 6600): hevc_amf and libx265 both produce Main 10 yuv420p10le, and a dark
+  16-bit gradient keeps 69 distinct luma levels instead of 18 in 8-bit.
+  hevc_nvenc 10-bit is implemented but untested (no NVIDIA GPU here). 8-bit
+  remains the default and its FFmpeg command is unchanged.
+- Crop position: choose which part of the picture is kept when filling the
+  frame (top/left … bottom/right) instead of always the centre.
+- Resolutions: 1440p, vertical 1080x1920 and 2160x3840, and source size
+  (the first frame's dimensions, rounded down to even numbers).
+- Render dialog: quality presets next to the numeric value, and the video
+  length for the chosen frame rate.
+- Projects saved earlier load unchanged (8-bit, centred crop).
+
 ## Unreleased — responsiveness (2026-11-16)
 
 - Import builds previews for up to 8 frames at once (4 with TIFF, 2 with RAW);

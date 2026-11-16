@@ -17,15 +17,19 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from astrolapse.core.deflicker_engine import (
-    DeflickerSettings, apply_exposure, calculate_corrections, is_pillow_source,
-    load_corrected_rgb, load_source,
+    DeflickerSettings, apply_exposure, calculate_corrections, exposure_lut_8_to_16,
+    is_pillow_source, load_corrected_rgb, load_source,
 )
+from astrolapse.core.image_loader import dimensions as image_dimensions
 from astrolapse.core.luminance_analyzer import Analysis, source_signature
 from astrolapse.core.sequence_manager import Cancelled
 from astrolapse.core.raw_decoder import RawSettings, is_raw
 
 log = logging.getLogger(__name__)
-_RESOLUTIONS = {"1080p": (1920, 1080), "4k": (3840, 2160)}
+# "source" uses the first frame's own size (rounded down to even numbers).
+_RESOLUTIONS = {"1080p": (1920, 1080), "1440p": (2560, 1440), "4k": (3840, 2160),
+                "1080p-vertical": (1080, 1920), "4k-vertical": (2160, 3840), "source": None}
+_MAX_SOURCE_SIDE = 8192
 _STALL_SECONDS = 120.0
 _PROBE_SECONDS = 15.0
 MIN_FPS, MAX_FPS = 1, 120
@@ -53,6 +57,10 @@ class VideoSettings:
     # Fade lengths in seconds at the start/end of the video; 0 disables a fade.
     audio_fade_in: float = 0.0
     audio_fade_out: float = AUDIO_FADE_SECONDS
+    # 10-bit output needs H.265 (HEVC Main 10) and keeps smoother dark gradients.
+    bit_depth: int = 8
+    # Which part survives "crop": 0 keeps the top/left, 0.5 the centre, 1 the bottom/right.
+    crop_position: float = 0.5
 
     def __post_init__(self):
         for name, choices in (("resolution", _RESOLUTIONS), ("codec", {"h264", "h265"}),
@@ -64,6 +72,13 @@ class VideoSettings:
             raise ValueError(f"Video FPS must be an integer from {MIN_FPS} to {MAX_FPS}")
         if type(self.quality) is not int or not 0 <= self.quality <= 51:
             raise ValueError("Video quality must be an integer from 0 to 51")
+        if type(self.bit_depth) is not int or self.bit_depth not in (8, 10):
+            raise ValueError("Video bit depth must be 8 or 10")
+        if self.bit_depth == 10 and self.codec != "h265":
+            raise ValueError("10-bit video requires the H.265 codec")
+        if (type(self.crop_position) not in (int, float) or not math.isfinite(self.crop_position)
+                or not 0 <= self.crop_position <= 1):
+            raise ValueError("Video crop position must be from 0 to 1")
         if not isinstance(self.ffmpeg_path, str) or "\0" in self.ffmpeg_path:
             raise ValueError("Invalid FFmpeg executable path")
         if not isinstance(self.audio_path, str) or "\0" in self.audio_path:
@@ -79,6 +94,7 @@ class VideoSettings:
 
     @property
     def dimensions(self):
+        """Output (width, height), or None for "source" until the frames are known."""
         return _RESOLUTIONS[self.resolution]
 
     def to_dict(self):
@@ -245,10 +261,19 @@ def _encoder_threads():
     return max(4, min(16, (os.cpu_count() or 4) - 2))
 
 
-def _command(executable, output, settings, encoder, frame_count):
-    width, height = settings.dimensions
+def _pixel_format(settings, encoder):
+    """Encoder input format: 8-bit 4:2:0, or 10-bit 4:2:0 in the layout the encoder accepts."""
+    if settings.bit_depth == 8:
+        return "yuv420p"
+    return "p010le" if is_hardware_encoder(encoder) else "yuv420p10le"
+
+
+def _command(executable, output, settings, encoder, frame_count, dimensions=None):
+    width, height = dimensions or settings.dimensions
+    pixel_format = _pixel_format(settings, encoder)
     command = [executable, "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin",
-        "-progress", "pipe:1", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-progress", "pipe:1", "-y", "-f", "rawvideo", "-pixel_format",
+        "rgb24" if settings.bit_depth == 8 else "rgb48le",
         "-video_size", f"{width}x{height}", "-framerate", str(settings.fps),
         "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "pc",
         "-i", "pipe:0"]
@@ -260,8 +285,12 @@ def _command(executable, output, settings, encoder, frame_count):
         command += ["-i", settings.audio_path, "-map", "0:v:0", "-map", "1:a:0"]
     else:
         command += ["-an"]
-    command += ["-vf", "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p",
+    command += ["-vf", f"scale=in_range=full:out_range=limited:out_color_matrix=bt709,format={pixel_format}",
         "-c:v", encoder]
+    if settings.bit_depth == 10:
+        command += ["-profile:v", "main10"]
+        if encoder == "hevc_amf":
+            command += ["-bitdepth", "10"]
     if encoder.endswith("_nvenc"):
         command += ["-preset", "p4"]
         if settings.quality == 0:
@@ -293,14 +322,59 @@ def _command(executable, output, settings, encoder, frame_count):
             filters.append(f"afade=t=out:st={max(0.0, duration - fade_out):.6f}:d={fade_out:.6f}")
         command += ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-af", ",".join(filters),
             "-t", f"{duration:.6f}"]
-    command += ["-pix_fmt", "yuv420p", "-color_primaries", "bt709",
+    command += ["-pix_fmt", pixel_format, "-color_primaries", "bt709",
         "-color_trc", "iec61966-2-1", "-colorspace", "bt709", "-color_range", "tv",
         "-fps_mode", "passthrough", "-frames:v", str(frame_count),
         "-movflags", "+faststart", "-f", "mp4", str(output)]
     return command
 
 
-def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None):
+def _fit_box(size, dimensions, fit, position):
+    """Return (source box, output size, paste offset) mapping a frame into the video frame.
+
+    crop: the largest source region with the output's aspect ratio, placed by
+    position along the axis that has excess. pad: the whole source, centred.
+    """
+    width, height = size
+    out_width, out_height = dimensions
+    if fit == "crop":
+        scale = max(out_width / width, out_height / height)
+        crop_width, crop_height = min(width, out_width / scale), min(height, out_height / scale)
+        left, top = (width - crop_width) * position, (height - crop_height) * position
+        return (left, top, left + crop_width, top + crop_height), (out_width, out_height), (0, 0)
+    scale = min(out_width / width, out_height / height)
+    fitted = (max(1, min(out_width, round(width * scale))), max(1, min(out_height, round(height * scale))))
+    return ((0, 0, width, height), fitted,
+            ((out_width - fitted[0]) // 2, (out_height - fitted[1]) // 2))
+
+
+def _prepare_frame_16(source, ev, dimensions, fit, position, raw_settings=None, cancel=None):
+    """One little-endian RGB48 frame for 10-bit output.
+
+    16-bit sources keep their precision; 8-bit sources are corrected into
+    16-bit so the correction and the resize add no 8-bit rounding of their own.
+    Channels are resampled as float because Pillow has no 16-bit RGB mode.
+    """
+    decoded = (load_source(source, raw_settings=raw_settings, cancel=cancel) if is_raw(source)
+               else load_source(source))
+    pixels = decoded.pixels
+    if pixels.dtype == np.uint8:
+        pixels = exposure_lut_8_to_16(ev)[pixels]
+    else:
+        pixels = apply_exposure(pixels, ev)
+    if pixels.ndim == 2:
+        pixels = np.repeat(pixels[:, :, None], 3, axis=2)
+    box, size, offset = _fit_box((pixels.shape[1], pixels.shape[0]), dimensions, fit, position)
+    frame = np.zeros((dimensions[1], dimensions[0], 3), dtype="<u2")
+    for channel in range(3):
+        plane = Image.fromarray(pixels[:, :, channel].astype(np.float32), "F")
+        resized = np.asarray(plane.resize(size, Image.Resampling.LANCZOS, box=box))
+        frame[offset[1]:offset[1] + size[1], offset[0]:offset[0] + size[0], channel] = np.rint(
+            np.clip(resized, 0, 65535))
+    return frame.tobytes()
+
+
+def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None, position=0.5):
     """Correct source precision, then quantize/fit a single RGB24 video frame."""
     if is_pillow_source(source):
         image = load_corrected_rgb(source, ev)
@@ -317,7 +391,8 @@ def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None):
             pixels = display
         image = Image.fromarray(pixels).convert("RGB")
     if fit == "crop":
-        return ImageOps.fit(image, dimensions, method=Image.Resampling.LANCZOS).tobytes()
+        return ImageOps.fit(image, dimensions, method=Image.Resampling.LANCZOS,
+                            centering=(position, position)).tobytes()
     fitted = ImageOps.contain(image, dimensions, method=Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", dimensions, (0, 0, 0))
     canvas.paste(fitted, ((dimensions[0] - fitted.width) // 2, (dimensions[1] - fitted.height) // 2))
@@ -333,16 +408,17 @@ _CPU_ENCODE_PREPARE_WORKERS = 4
 _RAW_PREPARE_WORKERS = 2
 
 
-def _prepare_limits(sources, hardware_encoder=True):
+def _prepare_limits(sources, hardware_encoder=True, bit_depth=8):
     """Return (pool workers, frames submitted ahead of the writer, including the next one)."""
+    # 16-bit frames for 10-bit output are twice the size, so fewer are in flight.
     limit = (_RAW_PREPARE_WORKERS if any(is_raw(source) for source in sources) else
-             _PREPARE_WORKERS if hardware_encoder else _CPU_ENCODE_PREPARE_WORKERS)
+             _PREPARE_WORKERS if hardware_encoder and bit_depth == 8 else _CPU_ENCODE_PREPARE_WORKERS)
     workers = max(1, min(limit, (os.cpu_count() or 2) - 1, len(sources)))
     return workers, workers + 2
 
 
 def _run_attempt(executable, output, settings, encoder, sources, signatures, corrections,
-                 cancel, progress, raw_settings=None):
+                 cancel, progress, raw_settings=None, dimensions=None):
     """Supervise the child while one bounded writer and two readers handle pipes.
 
     The writer feeds frames strictly in order while a small pool prepares the
@@ -350,7 +426,8 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
     writer in pipe.write. Source decode itself is not interruptible, so teardown
     joins the pool and threads before returning to avoid live workers.
     """
-    process = subprocess.Popen(_command(executable, output, settings, encoder, len(sources)),
+    dimensions = dimensions or settings.dimensions
+    process = subprocess.Popen(_command(executable, output, settings, encoder, len(sources), dimensions),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         bufsize=0, **_subprocess_options())
     stop, writer_done = Event(), Event()
@@ -371,15 +448,23 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
         source = sources[index]
         if source_signature(source) != signatures[index]:
             raise ValueError(f"Source changed before render: {source.name}; analyze again")
-        frame = (_prepare_frame(source, corrections[index], settings.dimensions, settings.fit,
-                                raw_settings=raw_settings, cancel=cancel) if is_raw(source) else
-                 _prepare_frame(source, corrections[index], settings.dimensions, settings.fit))
+        if settings.bit_depth == 10:
+            frame = _prepare_frame_16(source, corrections[index], dimensions, settings.fit,
+                                      settings.crop_position, raw_settings=raw_settings, cancel=cancel)
+        elif is_raw(source):
+            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit,
+                                   raw_settings=raw_settings, cancel=cancel, position=settings.crop_position)
+        elif settings.crop_position != 0.5:
+            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit,
+                                   position=settings.crop_position)
+        else:
+            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit)
         if source_signature(source) != signatures[index]:
             raise ValueError(f"Source changed during render: {source.name}; analyze again")
         return frame
 
     def write_frames():
-        workers, in_flight = _prepare_limits(sources, is_hardware_encoder(encoder))
+        workers, in_flight = _prepare_limits(sources, is_hardware_encoder(encoder), settings.bit_depth)
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="AstroLapse video frame")
         pending = deque()
         submitted = 0
@@ -519,13 +604,30 @@ def _destination(output_path, sources):
     return destination
 
 
+def _source_dimensions(sources, raw_settings, cancel):
+    """Even output size taken from the first frame (4:2:0 video needs even sides)."""
+    try:
+        width, height = (image_dimensions(sources[0], raw_settings, cancel) if is_raw(sources[0])
+                         else image_dimensions(sources[0]))
+    except Cancelled:
+        raise
+    except Exception as error:
+        raise ValueError(f"Cannot read the size of {sources[0].name}: {error}") from error
+    width, height = width // 2 * 2, height // 2 * 2
+    if not 16 <= width <= _MAX_SOURCE_SIDE or not 16 <= height <= _MAX_SOURCE_SIDE:
+        raise ValueError(f"Source size {width}x{height} cannot be used as a video size; "
+                         "choose a fixed resolution")
+    return width, height
+
+
 def render_video(paths, analysis, deflicker_settings, output_path, video_settings,
                  cancel: Event, progress=lambda *args: None, raw_settings=None):
     """Render every source frame, publishing only a complete new MP4.
 
     Auto tries advertised NVENC, then AMF, then CPU, restarting from frame 1 on a process
     failure. Source/decode failures and cancellation never trigger a retry.
-    Output is 8-bit YUV420 with BT.709 primaries/matrix and preserved sRGB transfer.
+    Output is 8-bit (or, for H.265, optionally 10-bit) YUV420 with BT.709
+    primaries/matrix and preserved sRGB transfer.
     FFmpeg writes only an owned temporary file; caller destinations are not passed
     to the subprocess and are never overwritten.
     """
@@ -555,6 +657,7 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
         progress(0, len(sources), "Checking music file")
         probe_audio(capabilities.ffmpeg_path, audio, cancel)
         settings = VideoSettings.from_dict({**settings.to_dict(), "audio_path": str(audio)})
+    dimensions = settings.dimensions or _source_dimensions(sources, raw_settings, cancel)
     descriptor, name = tempfile.mkstemp(prefix=".astrolapse-video-", suffix=".mp4", dir=destination.parent)
     os.close(descriptor)
     temporary = Path(name).resolve()
@@ -566,6 +669,8 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
                 raise ValueError("Source files changed before rendering; analyze again")
             try:
                 raw_options = {"raw_settings": raw_settings} if any(is_raw(p) for p in sources) else {}
+                if dimensions != settings.dimensions:
+                    raw_options["dimensions"] = dimensions
                 _run_attempt(capabilities.ffmpeg_path, temporary, settings, encoder, sources,
                     validated.signatures, corrections, cancel, progress, **raw_options)
                 break
