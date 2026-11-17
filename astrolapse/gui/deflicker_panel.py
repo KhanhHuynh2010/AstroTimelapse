@@ -22,6 +22,17 @@ class DeflickerPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
+        # Analyze stays usable while the controls below wait for an analysis.
+        self.analyze_button = QPushButton("Analyze")
+        self.analyze_button.setObjectName("primaryButton")
+        layout.addWidget(self.analyze_button)
+        layout.addSpacing(8)
+        self.controls = QWidget()
+        outer = layout
+        layout = QVBoxLayout(self.controls)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        outer.addWidget(self.controls)
         layout.addWidget(section_title("Deflicker"))
         self.enabled = QCheckBox("Enable Deflicker")
         self.enabled.setChecked(True)
@@ -48,6 +59,7 @@ class DeflickerPanel(QWidget):
         self.mode = QComboBox()
         self.mode.addItems(["Original", "Corrected"])
         layout.addWidget(self.mode)
+        layout = outer
         self.ev_label = QLabel("Analyze to calculate correction")
         self.ev_label.setObjectName("valueLabel")
         self.ev_label.setWordWrap(True)

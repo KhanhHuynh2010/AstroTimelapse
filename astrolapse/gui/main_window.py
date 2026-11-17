@@ -317,7 +317,7 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         for entry in (new_action, open_action, save_action, None, import_action, self.music_action,
-                      self.raw_action, None, self.analyze_action, spacer, self.export_action,
+                      self.raw_action, spacer, self.export_action,
                       self.render_action):
             if entry is None:
                 toolbar.addSeparator()
@@ -438,6 +438,10 @@ class MainWindow(QMainWindow):
         self.deflicker = DeflickerPanel()
         self.deflicker.settings_changed.connect(self.deflicker_changed)
         self.deflicker.mode_changed.connect(self.request_preview)
+        self.deflicker.analyze_button.setToolTip(self.analyze_action.toolTip())
+        self.deflicker.analyze_button.clicked.connect(self.analyze_action.trigger)
+        # Not on the toolbar any more; registered on the window so F5 still works.
+        self.addAction(self.analyze_action)
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.addWidget(self.deflicker)
@@ -512,7 +516,8 @@ class MainWindow(QMainWindow):
         self.export_action.setEnabled(bool(count) and not busy)
         self.render_action.setEnabled(self.export_action.isEnabled())
         self.raw_action.setEnabled(not busy)
-        self.deflicker.setEnabled(analyzed and not busy)
+        self.deflicker.analyze_button.setEnabled(self.analyze_action.isEnabled())
+        self.deflicker.controls.setEnabled(analyzed and not busy)
         self.smoothing.setEnabled(bool(count) and not busy)
         self.browser.setEnabled(not importing)
         self.chart.setEnabled(not importing)

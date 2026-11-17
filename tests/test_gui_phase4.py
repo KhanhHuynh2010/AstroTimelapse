@@ -75,7 +75,8 @@ def test_background_video_render_settings_progress_and_result(app, tmp_path, mon
     assert window.statusBar().toolTip() == ""
     assert not window.render_action.isEnabled()
     assert not window.export_action.isEnabled()
-    assert not window.deflicker.isEnabled()
+    assert not window.deflicker.controls.isEnabled()
+    assert not window.deflicker.analyze_button.isEnabled()
     assert window.slider.isEnabled()
     wait_until(app, lambda: window.video_worker is None)
     timer.stop()

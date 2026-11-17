@@ -153,6 +153,24 @@ def test_analysis_graph_smoothing_save_reopen(app, tmp_path, monkeypatch):
     window.close()
 
 
+def test_side_panel_analyze_button_unlocks_deflicker(app, tmp_path):
+    source = tmp_path / "photos"
+    source.mkdir()
+    Image.new("RGB", (40, 20), (50, 50, 50)).save(source / "1.jpg")
+    window = MainWindow(tmp_path / "cache")
+    assert not window.deflicker.analyze_button.isEnabled()
+    window.start_import(source)
+    wait_until(app, lambda: window.import_worker is None and window.preview_worker is None)
+    assert window.deflicker.analyze_button.isEnabled()
+    assert not window.deflicker.controls.isEnabled()
+    window.deflicker.analyze_button.click()
+    wait_until(app, lambda: window.analysis_worker is None)
+    assert window.sequence.analysis is not None
+    assert window.deflicker.controls.isEnabled()
+    window.dirty = False
+    window.close()
+
+
 def test_cancel_analysis_retains_previous_results(app, tmp_path, monkeypatch):
     import astrolapse.core.luminance_analyzer as analyzer
 

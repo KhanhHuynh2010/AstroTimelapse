@@ -117,7 +117,8 @@ def test_background_export_and_error_reporting(app, tmp_path, monkeypatch):
     monkeypatch.setattr(window, "show_error", errors.append)
     window.start_export(destination)
     assert not window.analyze_action.isEnabled()
-    assert not window.deflicker.isEnabled()
+    assert not window.deflicker.controls.isEnabled()
+    assert not window.deflicker.analyze_button.isEnabled()
     wait_until(app, lambda: window.export_worker is None)
     timer.stop()
     assert ticks
@@ -155,7 +156,8 @@ def test_cancel_export_unlocks_controls(app, tmp_path, monkeypatch):
         release.set()
     wait_until(app, lambda: window.export_worker is None)
     assert window.statusBar().currentMessage() == "Export cancelled"
-    assert window.deflicker.isEnabled() and window.analyze_action.isEnabled()
+    assert window.deflicker.controls.isEnabled() and window.analyze_action.isEnabled()
+    assert window.deflicker.analyze_button.isEnabled()
     assert not (tmp_path / "cancelled").exists()
     window.dirty = False
     window.close()

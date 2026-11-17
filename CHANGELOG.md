@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Analyze button in the deflicker panel (2026-11-17)
+
+- Analyze moved from the toolbar to the top of the right-hand deflicker panel,
+  so the workflow reads top to bottom: Analyze, then adjust deflicker. F5
+  still runs it. Only the deflicker controls are locked before analysis; the
+  Analyze button stays available.
+
 ## Unreleased — viewer zoom and pan (2026-11-16)
 
 - The viewer zooms with the mouse wheel (around the cursor), pans by dragging
