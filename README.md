@@ -1,5 +1,18 @@
 # AstroLapse
 
+Free, offline Windows tool for turning photo sequences into timelapse videos:
+import JPEG/TIFF (or RAW, optionally) frames, analyse brightness, remove flicker
+automatically, preview, and render up to 4K with FFmpeg. Original photos are
+never modified.
+
+AstroLapse is a hobby project, written largely with the help of an AI coding
+assistant (Claude) under the author's direction and testing. It is not a
+replacement for every feature of commercial tools. Bug reports and suggestions
+are welcome via GitHub Issues. Licensed under the
+[GNU General Public License v3.0 or later](LICENSE).
+
+## Technical overview
+
 Offline Windows 11 image-sequence application built with Python and PySide6.
 Phases 1–4 provide folder import, thumbnails, fit-to-window previews, frame
 navigation, background luminance analysis, an interactive brightness graph,
@@ -155,9 +168,22 @@ Packaging has not been executed or validated. No executable release is claimed.
 - RAW decoding uses optional rawpy/LibRaw or an explicitly configured RawTherapee
   CLI with a fixed PP3. Candidate file extensions do not prove camera support.
 - Windows packaging instructions are in [packaging](docs/packaging.md).
-- No playback, free zoom/pan, color-managed soft proofing or folder relocation UI.
+- No color-managed soft proofing or folder relocation UI.
 - Synthetic tests do not establish performance for 600 full-resolution camera files.
 
 See [user guide](docs/user_guide.md), [architecture](docs/architecture.md),
 [development status](DEV_STATUS.md) and [changelog](CHANGELOG.md).
 The master requirements are stored as `MASTER_REQUIREMENT.md` (singular).
+
+## License
+
+Copyright (C) 2026 KhanhHuynh2010
+
+AstroLapse is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed WITHOUT ANY WARRANTY; see [LICENSE](LICENSE).
+
+FFmpeg, RawTherapee and
+Python packages such as PySide6 (LGPL) are separate projects under their own
+licenses; FFmpeg and RawTherapee are not included in this repository.

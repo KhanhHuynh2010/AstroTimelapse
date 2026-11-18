@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — public release preparation (2026-11-18)
+
+- Released under the GNU GPL v3.0 or later (`LICENSE`); `pyproject.toml`
+  references it.
+- README starts with a plain-language introduction and a license section, and
+  no longer lists playback and zoom/pan as missing.
+
 ## Unreleased — plain crop choices (2026-11-18)
 
 - Crop position is a choice of three named by what is kept: "Keep top — crop
