@@ -1,6 +1,16 @@
 # AstroLapse development status
 
-Updated: 2026-11-16 (Asia/Saigon)
+Updated: 2026-11-18 (Asia/Saigon)
+
+## Usability follow-up (2026-11-17/18)
+
+On branch `review-improvements`; 292 passed, 2 skipped.
+
+- Analyze moved from the toolbar into the deflicker panel (F5 still works).
+- Render quality is a 1–10 slider (10 = best) mapped to encoder values
+  14…34; projects keep storing the encoder value.
+- Crop position is three named choices (keep top / centre / keep bottom, or
+  left/right when the sides are cropped) instead of a slider.
 
 ## Review follow-up: speed, interface, 10-bit, viewer zoom (2026-11-16)
 
@@ -231,7 +241,9 @@ Phase 4 limitations:
 - Correction runs at source precision; resizing occurs after 8-bit sRGB
   quantization. Video is silent and does not carry source image EXIF/XMP metadata.
 - CPU CRF and NVENC quality values are approximate across encoders; quality 0
-  uses NVENC constant QP0 rather than CQ0 (which means automatic there).
+  uses NVENC constant QP0 rather than CQ0 (which means automatic there). The
+  dialog's 1–10 scale only selects 14…34; other values (e.g. 0) are reachable
+  only from older saved settings and are kept until the slider is moved.
 - Cancellation stops the child to unblock pipe writes, then waits for an active
   source decode/correction/resize to finish. A 120-second inactivity watchdog is
   paused while source preparation runs. A forced process exit can leave an owned

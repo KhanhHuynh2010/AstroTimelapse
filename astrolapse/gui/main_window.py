@@ -874,8 +874,9 @@ class MainWindow(QMainWindow):
     def render_images(self):
         if not self.ensure_analysis("render"):
             return
+        source_size = next((tuple(size) for size in self.sequence.sizes if size[0] and size[1]), None)
         dialog = VideoRenderDialog(self.sequence.folder, self.sequence.video_settings, self,
-                                   frame_count=len(self.sequence.frames))
+                                   frame_count=len(self.sequence.frames), source_size=source_size)
         if dialog.exec():
             self.start_video_render(dialog.destination(), dialog.settings())
             self.update_music_label()

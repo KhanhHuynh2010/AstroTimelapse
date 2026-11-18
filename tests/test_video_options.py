@@ -136,20 +136,61 @@ def test_source_dimensions_are_even_and_bounded(tmp_path):
         video._source_dimensions([tmp_path / "missing.png"], None, None)
 
 
+def test_quality_scale_maps_and_keeps_off_grid_values(app, tmp_path):
+    from astrolapse.gui.video_dialog import QUALITY_LEVELS, level_for_quality
+
+    values = [QUALITY_LEVELS[level][0] for level in range(1, 11)]
+    assert values == sorted(values, reverse=True)  # higher level, lower encoder value
+    assert all(level_for_quality(QUALITY_LEVELS[level][0]) == level for level in QUALITY_LEVELS)
+    assert level_for_quality(0) == 10 and level_for_quality(51) == 1
+    assert level_for_quality(21) == 7  # tie between 20 and 22 goes to better quality
+    # A saved value off the grid is rendered unchanged until the slider moves.
+    dialog = VideoRenderDialog(tmp_path, video.VideoSettings(quality=21))
+    assert dialog.quality.value() == 7 and dialog.settings().quality == 21
+    dialog.quality.setValue(8)
+    dialog.quality.setValue(7)
+    assert dialog.settings().quality == 20
+    dialog.close()
+
+
+def test_crop_choices_name_the_kept_edge(app, tmp_path):
+    settings = video.VideoSettings(resolution="4k", fit="crop", crop_position=0.0)
+    dialog = VideoRenderDialog(tmp_path, settings, source_size=(4096, 2736))
+    assert dialog.crop_position.count() == 3 and dialog.settings().crop_position == 0.0
+    assert dialog.crop_position.currentText() == "Keep top — crop bottom"
+    dialog.crop_position.setCurrentIndex(dialog.crop_position.findData(1.0))
+    assert dialog.crop_position.currentText() == "Keep bottom — crop top"
+    assert dialog.settings().crop_position == 1.0
+    # A 3:2 frame in a vertical video loses its sides instead.
+    dialog.resolution.setCurrentIndex(dialog.resolution.findData("4k-vertical"))
+    assert dialog.crop_position.currentText() == "Keep right — crop left"
+    dialog.close()
+    # A panorama wider than 16:9 also loses its sides in a landscape video.
+    dialog = VideoRenderDialog(tmp_path, settings, source_size=(6000, 2000))
+    assert dialog.crop_position.currentText() == "Keep left — crop right"
+    dialog.close()
+    # A saved position between the choices is kept unchanged.
+    dialog = VideoRenderDialog(tmp_path, video.VideoSettings(fit="crop", crop_position=0.25))
+    assert dialog.crop_position.count() == 4 and dialog.settings().crop_position == 0.25
+    assert dialog.crop_position.currentText().startswith("Saved setting — crop 25% from top")
+    dialog.close()
+
+
 def test_dialog_controls_round_trip(app, tmp_path):
     initial = video.VideoSettings(resolution="4k", codec="h265", bit_depth=10, fit="crop",
                                   crop_position=0.25, quality=18)
     dialog = VideoRenderDialog(tmp_path, initial, frame_count=48)
     assert dialog.settings() == initial
     assert "48 frames" in dialog.length.text() and "0:02.0" in dialog.length.text()
-    assert dialog.quality_preset.currentData() == 18 and dialog.crop_position.isEnabled()
+    assert dialog.quality.value() == 8 and dialog.crop_position.isEnabled()
+    assert dialog.quality_label.text() == "8 / 10 — High"
     # H.264 cannot be 10-bit: the choice is reset and disabled.
     dialog.codec.setCurrentIndex(dialog.codec.findData("h264"))
     assert dialog.settings().bit_depth == 8 and not dialog.bit_depth.isEnabled()
-    dialog.quality.setValue(21)
-    assert dialog.quality_preset.currentData() is None
-    dialog.preset_chosen(dialog.quality_preset.findData(24))
+    dialog.quality.setValue(5)
     assert dialog.settings().quality == 24
+    dialog.quality.setValue(10)
+    assert dialog.settings().quality == 14
     dialog.fit.setCurrentIndex(dialog.fit.findData("pad"))
     assert not dialog.crop_position.isEnabled()
     dialog.resolution.setCurrentIndex(dialog.resolution.findData("source"))

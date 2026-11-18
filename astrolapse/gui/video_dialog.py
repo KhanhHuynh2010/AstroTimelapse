@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
 
 from astrolapse.core.sequence_manager import Cancelled
 from astrolapse.export.video_encoder import (
-    AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings, detect_capabilities,
+    AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings, detect_capabilities, _RESOLUTIONS,
 )
 
 log = logging.getLogger(__name__)
@@ -48,18 +48,44 @@ def unused_path(path):
     return candidate
 
 
-# Encoder quality values (CRF / CQ / QP); approximate across encoders.
-QUALITY_PRESETS = (("Highest — largest file (14)", 14), ("High (18)", 18), ("Standard (20)", 20),
-                   ("Smaller file (24)", 24), ("Smallest (28)", 28))
+# User-facing 1–10 quality scale (10 = best) mapped to the encoder value
+# (CPU CRF, NVENC CQ, AMF QP; lower = better). Approximate across encoders.
+QUALITY_LEVELS = {10: (14, "Maximum"), 9: (16, "Very high"), 8: (18, "High"), 7: (20, "Standard"),
+                  6: (22, "Good"), 5: (24, "Medium"), 4: (26, "Smaller file"), 3: (28, "Small file"),
+                  2: (31, "Very small file"), 1: (34, "Smallest file")}
+
+
+# Crop position: 0 keeps the top/left edge, 0.5 the centre, 1 the bottom/right edge.
+CROP_POSITIONS = (0.0, 0.5, 1.0)
+RESOLUTION_SIZES = _RESOLUTIONS
+
+
+def crop_title(position, sides):
+    """Plain-language name for a crop position on the cropped axis."""
+    start, end = ("left", "right") if sides else ("top", "bottom")
+    if position == 0:
+        return f"Keep {start} — crop {end}"
+    if position == 1:
+        return f"Keep {end} — crop {start}"
+    if position == 0.5:
+        return f"Centre — crop {start} and {end} equally"
+    return f"Saved setting — crop {position:.0%} from {start}, {1 - position:.0%} from {end}"
+
+
+def level_for_quality(value):
+    """Nearest 1–10 level for an encoder value; ties go to the better quality."""
+    return min(QUALITY_LEVELS, key=lambda level: (abs(QUALITY_LEVELS[level][0] - value), -level))
 
 
 class VideoRenderDialog(QDialog):
-    def __init__(self, folder, settings, parent=None, frame_count=0):
+    def __init__(self, folder, settings, parent=None, frame_count=0, source_size=None):
         super().__init__(parent)
         self.setWindowTitle("Render timelapse video")
         self.resize(680, 640)
         self.initial = settings
         self.frame_count = frame_count
+        # (width, height) of the first frame; decides whether crop removes top/bottom or sides.
+        self.source_size = source_size
         self.detection_worker = None
         layout = QVBoxLayout(self)
         note = QLabel("Render every analyzed frame into a new MP4. Existing files are never overwritten. "
@@ -118,41 +144,39 @@ class VideoRenderDialog(QDialog):
             self.hardware.addItem(title, value)
         self.hardware.setCurrentIndex(self.hardware.findData(settings.hardware))
         form.addRow("Encoder", self.hardware)
-        self.quality = QSpinBox()
-        self.quality.setRange(0, 51)
-        self.quality.setValue(settings.quality)
-        self.quality.setToolTip("Encoder quality value: lower is better quality and a larger file.")
-        self.quality_preset = QComboBox()
-        for title, value in QUALITY_PRESETS:
-            self.quality_preset.addItem(title, value)
-        self.quality_preset.addItem("Custom", None)
+        # Encoder value actually rendered. A saved value that is not on the
+        # 1–10 grid is kept until the slider is moved.
+        self.encoder_quality = settings.quality
+        self.quality = QSlider(Qt.Orientation.Horizontal)
+        self.quality.setRange(1, 10)
+        self.quality.setPageStep(1)
+        self.quality.setValue(level_for_quality(settings.quality))
+        self.quality_label = QLabel()
+        self.quality_label.setObjectName("mutedLabel")
+        self.quality_label.setMinimumWidth(130)
         quality = QHBoxLayout()
-        quality.addWidget(self.quality_preset, 1)
-        quality.addWidget(self.quality)
+        quality.addWidget(self.quality, 1)
+        quality.addWidget(self.quality_label)
         form.addRow("Quality", quality)
-        self.quality_preset.activated.connect(self.preset_chosen)
         self.quality.valueChanged.connect(self.quality_changed)
-        self.quality_changed(settings.quality)
+        self.update_quality_label()
         self.fit = QComboBox()
         self.fit.addItem("Fit with black padding", "pad")
         self.fit.addItem("Fill and crop edges", "crop")
         self.fit.setCurrentIndex(self.fit.findData(settings.fit))
         form.addRow("Aspect ratio", self.fit)
-        self.crop_position = QSlider(Qt.Orientation.Horizontal)
-        self.crop_position.setRange(0, 100)
-        self.crop_position.setValue(round(settings.crop_position * 100))
-        self.crop_position.setToolTip("Which part of the picture is kept when cropping: left end keeps the "
-                                      "top (or left) edge, right end keeps the bottom (or right) edge.")
-        self.crop_label = QLabel()
-        self.crop_label.setObjectName("mutedLabel")
-        self.crop_label.setMinimumWidth(130)
-        self.quality.setMinimumWidth(64)
-        crop = QHBoxLayout()
-        crop.addWidget(self.crop_position, 1)
-        crop.addWidget(self.crop_label)
-        form.addRow("Crop position", crop)
-        self.crop_position.valueChanged.connect(self.crop_changed)
+        self.crop_position = QComboBox()
+        self.crop_position.setToolTip("Which part of the picture is kept when it is cropped to the video "
+                                      "shape. The cropped amount depends on the image and video shapes.")
+        for position in CROP_POSITIONS:
+            self.crop_position.addItem("", position)
+        # A saved position between the three choices is kept as its own entry.
+        if settings.crop_position not in CROP_POSITIONS:
+            self.crop_position.addItem("", float(settings.crop_position))
+        self.crop_position.setCurrentIndex(self.crop_position.findData(float(settings.crop_position)))
+        form.addRow("Crop position", self.crop_position)
         self.fit.currentIndexChanged.connect(self.crop_changed)
+        self.resolution.currentIndexChanged.connect(self.crop_changed)
         self.crop_changed()
         executable = QHBoxLayout()
         self.ffmpeg_path = QLineEdit(settings.ffmpeg_path)
@@ -181,7 +205,8 @@ class VideoRenderDialog(QDialog):
         self.capabilities.setWordWrap(True)
         self.capabilities.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.capabilities)
-        quality_note = QLabel("Quality uses CPU CRF, NVENC CQ or AMF QP; values are approximate across encoders. "
+        quality_note = QLabel("Quality 10 is best with the largest file; the same level looks slightly different "
+                              "on CPU, AMD and NVIDIA encoders. "
                               "Video output uses 4:2:0 chroma subsampling. "
                               "Music is encoded as AAC and cut to the video length with the start and fades "
                               "set in the Music tab; shorter music ends in silence.")
@@ -205,21 +230,29 @@ class VideoRenderDialog(QDialog):
             self.bit_depth.setCurrentIndex(self.bit_depth.findData(8))
         self.bit_depth.setEnabled(hevc)
 
-    def preset_chosen(self, index):
-        value = self.quality_preset.itemData(index)
-        if value is not None:
-            self.quality.setValue(value)
+    def quality_changed(self, level):
+        self.encoder_quality = QUALITY_LEVELS[level][0]
+        self.update_quality_label()
 
-    def quality_changed(self, value):
-        index = self.quality_preset.findData(value)
-        self.quality_preset.setCurrentIndex(index if index >= 0 else self.quality_preset.count() - 1)
+    def update_quality_label(self):
+        level = self.quality.value()
+        self.quality_label.setText(f"{level} / 10 — {QUALITY_LEVELS[level][1]}")
+        self.quality.setToolTip(f"Higher is better quality and a larger file. 8 suits star fields.\n"
+                                f"Encoder value (CRF/CQ/QP, lower is better): {self.encoder_quality}")
+
+    def crops_sides(self):
+        """True when cropping removes left/right edges, False for top/bottom."""
+        output = RESOLUTION_SIZES.get(self.resolution.currentData())
+        if output is None:
+            return False
+        source = self.source_size or (3, 2)  # unknown source: assume a landscape camera frame
+        return source[0] * output[1] > output[0] * source[1]
 
     def crop_changed(self):
-        cropping = self.fit.currentData() == "crop"
-        self.crop_position.setEnabled(cropping)
-        value = self.crop_position.value()
-        self.crop_label.setText("Centre" if value == 50 else "Top / left edge" if value == 0 else
-                                "Bottom / right edge" if value == 100 else f"{value}% from top/left")
+        self.crop_position.setEnabled(self.fit.currentData() == "crop")
+        sides = self.crops_sides()
+        for index in range(self.crop_position.count()):
+            self.crop_position.setItemText(index, crop_title(self.crop_position.itemData(index), sides))
 
     def choose_output(self):
         filename, _ = QFileDialog.getSaveFileName(self, "Choose a new MP4 path", self.output.text(),
@@ -281,10 +314,10 @@ class VideoRenderDialog(QDialog):
         same_song = audio_path == self.initial.audio_path
         return VideoSettings(resolution=self.resolution.currentData(), fps=self.fps.value(),
             codec=self.codec.currentData(), hardware=self.hardware.currentData(),
-            quality=self.quality.value(), fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip(),
+            quality=self.encoder_quality, fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip(),
             audio_path=audio_path, audio_start=self.initial.audio_start if same_song else 0.0,
             audio_fade_in=self.initial.audio_fade_in, audio_fade_out=self.initial.audio_fade_out,
-            bit_depth=self.bit_depth.currentData(), crop_position=self.crop_position.value() / 100)
+            bit_depth=self.bit_depth.currentData(), crop_position=self.crop_position.currentData())
 
     def destination(self):
         return Path(self.output.text().strip())

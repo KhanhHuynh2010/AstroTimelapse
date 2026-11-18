@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — plain crop choices (2026-11-18)
+
+- Crop position is a choice of three named by what is kept: "Keep top — crop
+  bottom", "Centre — crop top and bottom equally", "Keep bottom — crop top".
+  The words switch to left/right when the crop removes the sides (vertical
+  video, or frames wider than the video), judged from the first frame's size.
+  A saved position between the three is kept as its own "Saved setting" entry.
+
+## Unreleased — 1–10 video quality scale (2026-11-18)
+
+- Render dialog quality is a 1–10 slider (10 = best, largest file) instead of
+  encoder values where lower meant better. Levels map to encoder values
+  14, 16, 18, 20, 22, 24, 26, 28, 31, 34 (level 10 → 1); the value is shown
+  in the tooltip. Saved settings still store the encoder value, and a saved
+  value off this grid is rendered unchanged until the slider is moved.
+
 ## Unreleased — Analyze button in the deflicker panel (2026-11-17)
 
 - Analyze moved from the toolbar to the top of the right-hand deflicker panel,
