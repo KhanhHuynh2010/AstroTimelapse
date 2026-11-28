@@ -166,6 +166,27 @@ hover over the warning label for the full list.
   length for the chosen frame rate. The last used choices become the defaults
   for new sequences.
 
+## Crop the video in the viewer
+
+Frame the video before rendering instead of guessing in the render dialog:
+
+1. Choose a shape in the crop list under the viewer: original shape, 16:9,
+   9:16, 4:3, 3:2, 1:1, 4:5, 21:9 or 2.39:1. A frame of that shape appears,
+   as large as fits, with the area outside it dimmed.
+2. Drag inside the frame to move it; drag a corner to resize it. The shape is
+   kept. The status bar shows the crop size in source pixels.
+3. Click **Done**. The viewer then shows only the cropped picture, and so does
+   **Play**, so you see the video framing before rendering. **Edit crop**
+   returns to editing; "No crop" removes it.
+
+The crop is the same for every frame and is saved with the project. It is
+applied to the source frame before resizing to the video resolution, so pick a
+resolution of the same shape (for example 9:16 with a vertical resolution) to
+avoid further cropping or black bars; the render dialog warns when the shapes
+differ, and then **Aspect ratio** decides how the crop is fitted. **Source
+size** renders the crop at its own pixel size. Exported images and source
+files are never cropped.
+
 ## Viewer zoom
 
 Mouse wheel zooms around the cursor, dragging pans, and a double-click (or the

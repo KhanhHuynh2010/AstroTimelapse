@@ -10,12 +10,13 @@ from PySide6.QtGui import QAction, QImage, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
     QSlider, QFileDialog, QMessageBox, QProgressBar, QSizePolicy, QSpinBox, QTabWidget,
-    QDoubleSpinBox)
+    QDoubleSpinBox, QComboBox)
 
 from astrolapse.core.sequence_manager import PreviewCache, scan, Cancelled
 from astrolapse.core.project_manager import save_project, load_project
 from astrolapse.core.luminance_analyzer import Analysis, analyze_sequence, smooth_brightness
 from astrolapse.core.luminance_analyzer import source_signature
+from astrolapse.core.crop_geometry import CROP_ASPECTS, aspect_ratio, normalized_ratio, reshape_crop
 from PIL import Image
 
 from astrolapse.core.deflicker_engine import (DeflickerSettings, calculate_corrections,
@@ -25,7 +26,7 @@ from astrolapse.export.video_encoder import (AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS,
                                              render_video)
 from astrolapse.core.raw_decoder import RawSettings, RAW_EXTENSIONS
 from astrolapse.export.music import load_waveform
-from astrolapse.export.video_encoder import MAX_AUDIO_FADE
+from astrolapse.export.video_encoder import MAX_AUDIO_FADE, crop_box
 from .image_viewer import ImageViewer
 from .luminance_chart import LuminanceChart
 from .frame_table import FrameTable
@@ -390,6 +391,22 @@ class MainWindow(QMainWindow):
         self.zoom_button.clicked.connect(lambda: self.viewer.toggle_actual_size())
         self.viewer.zoom_changed.connect(lambda: self.zoom_button.setText(self.viewer.zoom_text()))
         self.viewer.detail_needed.connect(self.viewer_needs_detail)
+        self.viewer.crop_changed.connect(self.crop_edited)
+        self.crop_shape = QComboBox()
+        self.crop_shape.addItem("No crop", "")
+        self.crop_shape.addItem("Crop: original shape", "original")
+        for name in CROP_ASPECTS:
+            self.crop_shape.addItem(f"Crop: {name}", name)
+        self.crop_shape.setToolTip("Frame the video before rendering. Choose a shape, then drag inside the "
+                                   "frame to move it or drag a corner to resize it. The crop applies to "
+                                   "every frame of the video; source images and exported images are not cropped.")
+        self.crop_shape.currentIndexChanged.connect(self.crop_shape_changed)
+        self.crop_button = QPushButton("Edit crop")
+        self.crop_button.setCheckable(True)
+        self.crop_button.setMinimumWidth(84)  # "Edit crop" and "Done" without moving the row.
+        self.crop_button.setToolTip("Edit: show the whole frame with the crop on top.\n"
+                                    "Done: show only the cropped picture, as in the rendered video.")
+        self.crop_button.toggled.connect(self.crop_edit_toggled)
         self.speed = QSpinBox()
         self.speed.setRange(MIN_FPS, MAX_FPS)
         self.speed.setSuffix(" FPS")
@@ -402,7 +419,7 @@ class MainWindow(QMainWindow):
         self.playback.finished.connect(self.playback_finished)
         self.playback.music_error.connect(lambda message: self.statusBar().showMessage(message, 15000))
         for widget in (self.play_button, self.previous, self.slider, self.next, self.frame_label,
-                       self.speed, self.zoom_button):
+                       self.speed, self.zoom_button, self.crop_shape, self.crop_button):
             navigation.addWidget(widget, 1 if widget is self.slider else 0)
         content.addLayout(navigation)
         analysis_controls = QHBoxLayout()
@@ -529,6 +546,8 @@ class MainWindow(QMainWindow):
         self.speed.setEnabled(bool(count) and not busy)
         self.play_button.setText("Pause" if self.playback.playing else "Play")
         self.music_action.setEnabled(bool(count) and not busy)
+        self.crop_shape.setEnabled(bool(count) and not busy)
+        self.crop_button.setEnabled(bool(count) and not busy and self.viewer.crop is not None)
 
     def confirm_discard(self):
         if not self.dirty:
@@ -565,6 +584,7 @@ class MainWindow(QMainWindow):
         self.frame_table.set_sequence(None)
         self.music_label.clear()
         self.refresh_soundtrack()
+        self.sync_crop(editing=False)
         self.preview_source.clear()
         self.analysis_info.setText("No analysis yet")
         self.set_smoothing(21)
@@ -669,6 +689,7 @@ class MainWindow(QMainWindow):
                               (f"\n… {len(sequence.warnings)} warnings total" if len(sequence.warnings) > 6 else ""))
         self.warnings.setToolTip("\n".join(sequence.warnings))
         self.update_music_label()
+        self.sync_crop(editing=False)
         self.navigate(self.restore_index)
         self.dirty = self.pending_dirty or self.project_path is None
 
@@ -1081,6 +1102,8 @@ class MainWindow(QMainWindow):
                 return None
             return path if path.exists() else None
 
+        # Playback shows the video framing: the cropped picture only.
+        self.sync_crop(editing=False)
         settings = self.sequence.video_settings
         size = (max(64, self.viewer.width()), max(64, self.viewer.height()))
         self.preview_token += 1
@@ -1111,6 +1134,69 @@ class MainWindow(QMainWindow):
         self.update_controls()
         if self.sequence:
             self.navigate(index)
+
+    # Crop ---------------------------------------------------------------------
+    def frame_size(self):
+        """(width, height) of the first readable frame, or None."""
+        sizes = self.sequence.sizes if self.sequence else []
+        return next((tuple(size) for size in sizes if size[0] and size[1]), None)
+
+    def sync_crop(self, editing=None):
+        """Show the sequence's crop in the viewer and the crop controls."""
+        settings = self.sequence.video_settings if self.sequence else None
+        rect = settings.crop_rect if settings else None
+        self.crop_shape.blockSignals(True)
+        self.crop_shape.setCurrentIndex(max(0, self.crop_shape.findData(settings.crop_aspect if rect else "")))
+        self.crop_shape.blockSignals(False)
+        # The crop's own shape, so a crop keeps its proportions on any frame size.
+        ratio = rect[2] / rect[3] if rect else None
+        self.viewer.set_crop(rect, ratio, self.viewer.crop_editing if editing is None else editing)
+        self.crop_button.blockSignals(True)
+        self.crop_button.setChecked(self.viewer.crop_editing)
+        self.crop_button.blockSignals(False)
+        self.crop_button.setText("Done" if self.viewer.crop_editing else "Edit crop")
+        self.update_crop_status()
+        self.update_controls()
+
+    def update_crop_status(self):
+        settings = self.sequence.video_settings if self.sequence else None
+        size = self.frame_size()
+        if not settings or settings.crop_rect is None or not size:
+            self.crop_button.setToolTip("Edit: show the whole frame with the crop on top.\n"
+                                        "Done: show only the cropped picture, as in the rendered video.")
+            return
+        left, top, right, bottom = crop_box(size, settings.crop_rect)
+        message = f"Crop {settings.crop_aspect}: {right - left} × {bottom - top} px of the source frame"
+        self.crop_button.setToolTip(message)
+        self.statusBar().showMessage(message, 6000)
+
+    def crop_shape_changed(self):
+        if not self.sequence:
+            return
+        name = self.crop_shape.currentData()
+        settings = self.sequence.video_settings
+        self.stop_playback()
+        if not name:
+            self.sequence.video_settings = replace(settings, crop_rect=None, crop_aspect="")
+            editing = False
+        else:
+            size = self.frame_size() or (3, 2)
+            rect = reshape_crop(settings.crop_rect, normalized_ratio(aspect_ratio(name, size), size))
+            self.sequence.video_settings = replace(settings, crop_rect=rect, crop_aspect=name)
+            editing = True  # A new shape is placed for the user to adjust.
+        self.dirty = True
+        self.sync_crop(editing=editing)
+
+    def crop_edit_toggled(self, checked):
+        self.stop_playback()
+        self.sync_crop(editing=checked)
+
+    def crop_edited(self, rect):
+        if not self.sequence:
+            return
+        self.sequence.video_settings = replace(self.sequence.video_settings, crop_rect=rect)
+        self.dirty = True
+        self.update_crop_status()
 
     def import_music(self):
         if not self.sequence:

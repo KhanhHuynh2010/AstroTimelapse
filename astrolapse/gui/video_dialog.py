@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
     QFileDialog, QMessageBox, QSlider, QWidget)
 
 from astrolapse.core.sequence_manager import Cancelled
+from astrolapse.export.video_encoder import crop_box
 from astrolapse.export.video_encoder import (
     AUDIO_EXTENSIONS, MAX_FPS, MIN_FPS, VideoSettings, detect_capabilities, _RESOLUTIONS,
 )
@@ -86,6 +87,9 @@ class VideoRenderDialog(QDialog):
         self.frame_count = frame_count
         # (width, height) of the first frame; decides whether crop removes top/bottom or sides.
         self.source_size = source_size
+        if source_size and settings.crop_rect is not None:
+            left, top, right, bottom = crop_box(source_size, settings.crop_rect)
+            self.source_size = (right - left, bottom - top)
         self.detection_worker = None
         layout = QVBoxLayout(self)
         note = QLabel("Render every analyzed frame into a new MP4. Existing files are never overwritten. "
@@ -111,6 +115,10 @@ class VideoRenderDialog(QDialog):
         self.resolution.setToolTip("Source size uses the first frame's own dimensions. Very large frames "
                                    "can exceed what a GPU encoder accepts; Auto then falls back to CPU.")
         form.addRow("Resolution", self.resolution)
+        self.crop_info = QLabel()
+        self.crop_info.setObjectName("mutedLabel")
+        self.crop_info.setWordWrap(True)
+        form.addRow("Crop", self.crop_info)
         self.fps = QSpinBox()
         self.fps.setRange(MIN_FPS, MAX_FPS)
         self.fps.setSuffix(" FPS")
@@ -250,9 +258,24 @@ class VideoRenderDialog(QDialog):
 
     def crop_changed(self):
         self.crop_position.setEnabled(self.fit.currentData() == "crop")
+        self.update_crop_info()
         sides = self.crops_sides()
         for index in range(self.crop_position.count()):
             self.crop_position.setItemText(index, crop_title(self.crop_position.itemData(index), sides))
+
+    def update_crop_info(self):
+        crop = self.initial.crop_rect
+        if crop is None:
+            self.crop_info.setText("None — the whole frame. Choose a crop shape below the viewer to frame the video.")
+            return
+        shape = "original shape" if self.initial.crop_aspect == "original" else self.initial.crop_aspect
+        text = f"{shape} region set in the viewer"
+        if self.source_size:
+            text += f" ({self.source_size[0]} × {self.source_size[1]} px of the first frame)"
+            output = RESOLUTION_SIZES.get(self.resolution.currentData())
+            if output is not None and abs(output[0] / output[1] - self.source_size[0] / self.source_size[1]) > 0.01:
+                text += ". The video shape differs; the Aspect ratio setting decides how it fits"
+        self.crop_info.setText(text + ".")
 
     def choose_output(self):
         filename, _ = QFileDialog.getSaveFileName(self, "Choose a new MP4 path", self.output.text(),
@@ -317,7 +340,8 @@ class VideoRenderDialog(QDialog):
             quality=self.encoder_quality, fit=self.fit.currentData(), ffmpeg_path=self.ffmpeg_path.text().strip(),
             audio_path=audio_path, audio_start=self.initial.audio_start if same_song else 0.0,
             audio_fade_in=self.initial.audio_fade_in, audio_fade_out=self.initial.audio_fade_out,
-            bit_depth=self.bit_depth.currentData(), crop_position=self.crop_position.currentData())
+            bit_depth=self.bit_depth.currentData(), crop_position=self.crop_position.currentData(),
+            crop_rect=self.initial.crop_rect, crop_aspect=self.initial.crop_aspect)
 
     def destination(self):
         return Path(self.output.text().strip())

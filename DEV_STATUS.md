@@ -1,6 +1,19 @@
 # AstroLapse development status
 
-Updated: 2026-11-18 (Asia/Saigon)
+Updated: 2026-11-21 (Asia/Saigon)
+
+## Crop framing in the viewer (2026-11-21)
+
+306 passed, 2 skipped. The video crop is chosen and adjusted in the viewer
+(shape list, drag to move, corner drag to resize) and previewed with Done and
+Play; rendering applies it to the source before scaling.
+
+Verified 2026-11-28: a real FFmpeg (libx264) render of a 600x400 synthetic
+sequence with left-half and right-half crops gave 300x200 MP4s showing the
+correct region.
+
+Not verified: by hand in the running app on a real display (drag feel, cursor
+shapes). Image export ignores the crop by design.
 
 ## Usability follow-up (2026-11-17/18)
 

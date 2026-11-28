@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — crop framing in the viewer (2026-11-21)
+
+- New crop list and Edit crop / Done button under the viewer. A chosen shape
+  (original, 16:9, 9:16, 4:3, 3:2, 1:1, 4:5, 21:9, 2.39:1) places the largest
+  crop of that shape; drag inside to move it, drag a corner to resize it with
+  the shape kept. Done (and Play) show only the cropped picture.
+- The crop is stored in the project's video settings as `crop_rect`
+  (normalized left, top, width, height) and `crop_aspect`. Projects without
+  them load unchanged (no crop). It is not part of remembered defaults.
+- Rendering crops the source frame (8-bit and 10-bit paths) before fitting it
+  to the output resolution; "Source size" uses the crop's pixel size. The
+  render dialog shows the crop and warns when the video shape differs.
+- New `astrolapse/core/crop_geometry.py` (shape math) and `tests/test_crop.py`.
+
 ## Unreleased — public release preparation (2026-11-18)
 
 - Released under the GNU GPL v3.0 or later (`LICENSE`); `pyproject.toml`

@@ -20,6 +20,7 @@ from astrolapse.core.deflicker_engine import (
     DeflickerSettings, apply_exposure, calculate_corrections, exposure_lut_8_to_16,
     is_pillow_source, load_corrected_rgb, load_source,
 )
+from astrolapse.core.crop_geometry import CROP_ASPECT_NAMES, MIN_CROP_FRACTION
 from astrolapse.core.image_loader import dimensions as image_dimensions
 from astrolapse.core.luminance_analyzer import Analysis, source_signature
 from astrolapse.core.sequence_manager import Cancelled
@@ -61,8 +62,28 @@ class VideoSettings:
     bit_depth: int = 8
     # Which part survives "crop": 0 keeps the top/left, 0.5 the centre, 1 the bottom/right.
     crop_position: float = 0.5
+    # Region of the source frame kept in the video, normalized to the frame as
+    # (left, top, width, height); None keeps the whole frame. It is applied
+    # before the frame is fitted to the output resolution.
+    crop_rect: tuple | None = None
+    # Shape chosen for crop_rect in the viewer ("16:9", "original"...); "" with no crop.
+    crop_aspect: str = ""
 
     def __post_init__(self):
+        if self.crop_rect is not None:
+            rect = self.crop_rect
+            if (not isinstance(rect, (list, tuple)) or len(rect) != 4 or
+                    any(type(value) not in (int, float) or not math.isfinite(value) for value in rect)):
+                raise ValueError("Video crop must be four numbers: left, top, width, height")
+            left, top, width, height = (float(value) for value in rect)
+            if (left < 0 or top < 0 or width < MIN_CROP_FRACTION or height < MIN_CROP_FRACTION
+                    or left + width > 1 + 1e-9 or top + height > 1 + 1e-9):
+                raise ValueError("Video crop must lie inside the frame")
+            object.__setattr__(self, "crop_rect", (left, top, width, height))
+        if not isinstance(self.crop_aspect, str) or self.crop_aspect not in CROP_ASPECT_NAMES:
+            raise ValueError(f"Unsupported crop shape: {self.crop_aspect!r}")
+        if (self.crop_rect is None) != (self.crop_aspect == ""):
+            raise ValueError("Video crop region and crop shape must be set together")
         for name, choices in (("resolution", _RESOLUTIONS), ("codec", {"h264", "h265"}),
                               ("hardware", {"auto", "nvenc", "amf", "cpu"}), ("fit", {"pad", "crop"})):
             value = getattr(self, name)
@@ -329,6 +350,22 @@ def _command(executable, output, settings, encoder, frame_count, dimensions=None
     return command
 
 
+def crop_box(size, rect):
+    """Integer source box (left, top, right, bottom) for a normalized crop rectangle.
+
+    The rectangle is relative to the frame, so frames of slightly different
+    sizes (or a reduced preview) all keep the same part of the picture.
+    """
+    width, height = size
+    if rect is None:
+        return 0, 0, width, height
+    left = min(width - 1, max(0, round(rect[0] * width)))
+    top = min(height - 1, max(0, round(rect[1] * height)))
+    right = max(left + 1, min(width, round((rect[0] + rect[2]) * width)))
+    bottom = max(top + 1, min(height, round((rect[1] + rect[3]) * height)))
+    return left, top, right, bottom
+
+
 def _fit_box(size, dimensions, fit, position):
     """Return (source box, output size, paste offset) mapping a frame into the video frame.
 
@@ -348,7 +385,7 @@ def _fit_box(size, dimensions, fit, position):
             ((out_width - fitted[0]) // 2, (out_height - fitted[1]) // 2))
 
 
-def _prepare_frame_16(source, ev, dimensions, fit, position, raw_settings=None, cancel=None):
+def _prepare_frame_16(source, ev, dimensions, fit, position, raw_settings=None, cancel=None, region=None):
     """One little-endian RGB48 frame for 10-bit output.
 
     16-bit sources keep their precision; 8-bit sources are corrected into
@@ -362,6 +399,9 @@ def _prepare_frame_16(source, ev, dimensions, fit, position, raw_settings=None, 
         pixels = exposure_lut_8_to_16(ev)[pixels]
     else:
         pixels = apply_exposure(pixels, ev)
+    if region is not None:
+        left, top, right, bottom = crop_box((pixels.shape[1], pixels.shape[0]), region)
+        pixels = pixels[top:bottom, left:right]
     if pixels.ndim == 2:
         pixels = np.repeat(pixels[:, :, None], 3, axis=2)
     box, size, offset = _fit_box((pixels.shape[1], pixels.shape[0]), dimensions, fit, position)
@@ -374,7 +414,7 @@ def _prepare_frame_16(source, ev, dimensions, fit, position, raw_settings=None, 
     return frame.tobytes()
 
 
-def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None, position=0.5):
+def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None, position=0.5, region=None):
     """Correct source precision, then quantize/fit a single RGB24 video frame."""
     if is_pillow_source(source):
         image = load_corrected_rgb(source, ev)
@@ -390,6 +430,8 @@ def _prepare_frame(source, ev, dimensions, fit, raw_settings=None, cancel=None, 
                 display[start:start + rows] = ((block + 128) // 257).astype(np.uint8)
             pixels = display
         image = Image.fromarray(pixels).convert("RGB")
+    if region is not None:
+        image = image.crop(crop_box(image.size, region))
     if fit == "crop":
         return ImageOps.fit(image, dimensions, method=Image.Resampling.LANCZOS,
                             centering=(position, position)).tobytes()
@@ -448,17 +490,17 @@ def _run_attempt(executable, output, settings, encoder, sources, signatures, cor
         source = sources[index]
         if source_signature(source) != signatures[index]:
             raise ValueError(f"Source changed before render: {source.name}; analyze again")
+        options = {"region": settings.crop_rect} if settings.crop_rect is not None else {}
         if settings.bit_depth == 10:
             frame = _prepare_frame_16(source, corrections[index], dimensions, settings.fit,
-                                      settings.crop_position, raw_settings=raw_settings, cancel=cancel)
-        elif is_raw(source):
-            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit,
-                                   raw_settings=raw_settings, cancel=cancel, position=settings.crop_position)
-        elif settings.crop_position != 0.5:
-            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit,
-                                   position=settings.crop_position)
+                                      settings.crop_position, raw_settings=raw_settings, cancel=cancel,
+                                      **options)
         else:
-            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit)
+            if is_raw(source):
+                options.update(raw_settings=raw_settings, cancel=cancel)
+            if settings.crop_position != 0.5:
+                options["position"] = settings.crop_position
+            frame = _prepare_frame(source, corrections[index], dimensions, settings.fit, **options)
         if source_signature(source) != signatures[index]:
             raise ValueError(f"Source changed during render: {source.name}; analyze again")
         return frame
@@ -604,8 +646,9 @@ def _destination(output_path, sources):
     return destination
 
 
-def _source_dimensions(sources, raw_settings, cancel):
-    """Even output size taken from the first frame (4:2:0 video needs even sides)."""
+def _source_dimensions(sources, raw_settings, cancel, region=None):
+    """Even output size taken from the first frame, or from its crop region
+    when one is set (4:2:0 video needs even sides)."""
     try:
         width, height = (image_dimensions(sources[0], raw_settings, cancel) if is_raw(sources[0])
                          else image_dimensions(sources[0]))
@@ -613,6 +656,8 @@ def _source_dimensions(sources, raw_settings, cancel):
         raise
     except Exception as error:
         raise ValueError(f"Cannot read the size of {sources[0].name}: {error}") from error
+    left, top, right, bottom = crop_box((width, height), region)
+    width, height = right - left, bottom - top
     width, height = width // 2 * 2, height // 2 * 2
     if not 16 <= width <= _MAX_SOURCE_SIDE or not 16 <= height <= _MAX_SOURCE_SIDE:
         raise ValueError(f"Source size {width}x{height} cannot be used as a video size; "
@@ -657,7 +702,7 @@ def render_video(paths, analysis, deflicker_settings, output_path, video_setting
         progress(0, len(sources), "Checking music file")
         probe_audio(capabilities.ffmpeg_path, audio, cancel)
         settings = VideoSettings.from_dict({**settings.to_dict(), "audio_path": str(audio)})
-    dimensions = settings.dimensions or _source_dimensions(sources, raw_settings, cancel)
+    dimensions = settings.dimensions or _source_dimensions(sources, raw_settings, cancel, settings.crop_rect)
     descriptor, name = tempfile.mkstemp(prefix=".astrolapse-video-", suffix=".mp4", dir=destination.parent)
     os.close(descriptor)
     temporary = Path(name).resolve()
