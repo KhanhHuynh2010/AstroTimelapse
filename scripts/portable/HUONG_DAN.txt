@@ -1,0 +1,47 @@
+ASTROLAPSE @VERSION@ – HƯỚNG DẪN CÀI ĐẶT
+========================================
+
+AstroLapse ghép chuỗi ảnh (JPEG, PNG, TIFF) thành video timelapse: tự đo độ
+sáng từng khung, khử nhấp nháy (deflicker), xem trước, crop và xuất MP4 tới 4K.
+Ảnh gốc không bao giờ bị sửa. Chạy offline hoàn toàn trên máy.
+Được phát triển và kiểm tra trên Windows 11 64-bit.
+
+CÀI ĐẶT
+1. Giải nén file zip ra một thư mục bất kỳ (ví dụ Desktop).
+   Đừng chạy trực tiếp trong cửa sổ xem file zip.
+2. Bấm đúp CaiDat.cmd.
+   - Nếu Windows hiện "Windows protected your PC": bấm "More info" → "Run anyway".
+3. Xong: có shortcut "AstroLapse" trên Desktop và trong Start Menu.
+   Không cần quyền admin, không cần cài Python hay FFmpeg (đã kèm sẵn).
+
+Cài lại / cập nhật bản mới: giải nén bản mới, chạy lại CaiDat.cmd (cài đè).
+Project và cài đặt của bạn được giữ nguyên.
+
+DÙNG NHANH
+1. Import Images (Ctrl+I): chọn thư mục ảnh, nên xuất từ Lightroom dạng
+   JPEG hoặc TIFF, cùng kích thước.
+2. Analyze (F5): xem đồ thị độ sáng, chỉnh độ mượt (smoothing) nếu cần.
+3. Tuỳ chọn: chọn khung crop dưới khung xem ảnh, kéo để đặt vị trí.
+4. Play để xem trước, rồi Render Video (Ctrl+R) và chọn file .mp4 mới.
+Lưu project bằng Save (Ctrl+S). Hướng dẫn chi tiết (tiếng Anh):
+docs\user_guide.md trong thư mục cài đặt.
+
+NẾU APP KHÔNG MỞ
+Chạy "AstroLapse-debug.cmd" trong thư mục cài đặt (đường dẫn bên dưới):
+cửa sổ đen sẽ hiện thông báo lỗi. Chụp lại khi báo lỗi.
+
+GỠ CÀI ĐẶT
+Settings → Apps → AstroLapse → Uninstall, hoặc chạy GoCaiDat.cmd.
+Ảnh, project và video đã xuất không bị xoá.
+
+CÀI Ở ĐÂU
+  %LOCALAPPDATA%\Programs\AstroLapse
+  (kèm Python 3.12 bản embeddable và FFmpeg, chỉ dùng riêng cho AstroLapse,
+   không ảnh hưởng Python/FFmpeg khác trên máy)
+
+GIẤY PHÉP, MÃ NGUỒN, GÓP Ý
+AstroLapse là phần mềm tự do, giấy phép GNU GPL v3.0 trở lên (file LICENSE).
+Kèm theo: Python (PSF License), Qt/PySide6 (LGPL v3), NumPy, Pillow, tifffile,
+imagecodecs (giấy phép trong các thư mục *.dist-info), FFmpeg (GPL v3, xem
+ffmpeg\LICENSE và ffmpeg\README.txt).
+Mã nguồn, bản cập nhật, báo lỗi: https://github.com/KhanhHuynh2010/AstroTimelapse

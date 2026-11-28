@@ -160,13 +160,17 @@ def _subprocess_options():
 
 
 def bundled_ffmpeg():
-    """ffmpeg.exe shipped in an ``ffmpeg`` folder beside the packaged AstroLapse.exe, or None.
+    """ffmpeg.exe shipped with AstroLapse, or None.
 
-    Only a frozen (packaged) build looks there; running from source uses PATH.
+    A PyInstaller build keeps it in ``ffmpeg`` beside AstroLapse.exe; the
+    portable install keeps it in ``ffmpeg`` beside main.py and the
+    ``astrolapse`` package. A source checkout normally has neither, so it uses PATH.
     """
-    if not getattr(sys, "frozen", False):
-        return None
-    candidate = Path(sys.executable).resolve().parent / "ffmpeg" / "ffmpeg.exe"
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parents[2]
+    candidate = base / "ffmpeg" / "ffmpeg.exe"
     return str(candidate) if candidate.is_file() else None
 
 

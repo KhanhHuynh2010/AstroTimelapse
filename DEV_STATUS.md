@@ -2,7 +2,23 @@
 
 Updated: 2026-11-28 (Asia/Saigon)
 
-## 0.6.0 release bundle (2026-11-28)
+## 0.6.0 portable release (2026-11-28)
+
+Built `dist\portable-0.6.0\AstroLapse-0.6.0.zip` (136 MB; 338 MB installed).
+Verified on the development PC (Smart App Control on):
+- 307 passed, 2 skipped running the test suite with the portable runtime
+  (PySide6/numpy/Pillow loaded from the portable site-packages).
+- `CaiDat.cmd` installed in 6 s; shortcuts and the Settings > Apps entry were
+  created; the Start Menu shortcut opened the main window.
+- The installed copy used its own source and bundled FFmpeg and rendered a
+  30-frame 1080p MP4 (NVENC failed as expected, fell back to h264_amf).
+- Uninstall through the registered UninstallString removed the folder,
+  shortcuts, registry entry and its TEMP copy.
+
+Not verified: another PC; dragging/rendering by hand in the installed GUI;
+SmartScreen behaviour for a zip downloaded from the Internet.
+
+## 0.6.0 PyInstaller bundle (2026-11-28)
 
 307 passed, 2 skipped. Built `dist\release-0.6.0-final\AstroLapse` (327 MB) and
 `AstroLapse-0.6.0-win64.zip` (137 MB, zip integrity checked) with PyInstaller

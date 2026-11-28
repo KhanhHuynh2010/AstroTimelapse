@@ -1,4 +1,58 @@
-# Windows executable build
+# Windows release builds
+
+## Portable release with a one-click installer (recommended for sharing)
+
+```bat
+.runtime\python\python.exe scripts\build_portable.py --ffmpeg-dir C:\ffmpeg-8.1.1
+```
+
+Writes `dist\portable-<version>\AstroLapse-<version>\` and its `.zip`:
+
+```
+AstroLapse-<version>\
+  CaiDat.cmd       install (per user, no admin)
+  GoCaiDat.cmd     uninstall
+  HUONG_DAN.txt    Vietnamese end-user guide
+  files\           main.py, astrolapse\, docs, LICENSE, AstroLapse(-debug).cmd,
+                   python\ (embeddable 3.12 + packages), ffmpeg\ (ffmpeg.exe + licence)
+```
+
+Why not the PyInstaller exe: a locally built `AstroLapse.exe` is unsigned and
+has no reputation, so Windows Smart App Control blocks it outright (seen on the
+development PC). The portable release starts the Python Software Foundation's
+signed `pythonw.exe` with the source; on the development PC, with Smart App
+Control on, it installs, starts, renders (AMF) and uninstalls. That is evidence
+from one machine; Smart App Control decisions come from Microsoft's cloud
+reputation service and are not guaranteed elsewhere.
+
+The script must run with an *embeddable* Python (`.runtime\python`). It copies
+that runtime's top-level files, writes a `._pth` that adds the install folder,
+and copies the installed distributions in `DISTRIBUTIONS` file by file from
+their `RECORD` (no download, same versions the tests used). PySide6 WebEngine,
+Pdf, QML/Quick, 3D and other unused Qt modules, tools and plugins are removed;
+check a new PySide6 version by running the test suite with the portable runtime:
+
+```bat
+set QT_QPA_PLATFORM=offscreen
+dist\portable-0.6.0\AstroLapse-0.6.0\files\python\python.exe -c "import sys; sys.path.append(r'.runtime\python\Lib\site-packages'); import pytest; sys.exit(pytest.main(['-q', '-p', 'no:cacheprovider']))"
+```
+
+`CaiDat.cmd` waits while an installed AstroLapse is running, mirrors `files\`
+to `%LOCALAPPDATA%\Programs\AstroLapse` (robocopy /MIR, so reinstalling updates
+in place), removes the downloaded-file mark (`Unblock-File`), creates
+`AstroLapse.lnk` on the Desktop and in the Start Menu, and registers an entry in
+Settings > Apps (`HKCU\...\Uninstall\AstroLapse`). `GoCaiDat.cmd` removes the
+folder, shortcuts and that entry; when started from inside the install folder it
+continues from a copy in `%TEMP%`. Neither touches photos, projects, videos or
+the QSettings key `HKCU\Software\AstroLapse`. Templates live in `scripts\portable`
+(`@VERSION@`, `@SIZE_KB@` placeholders); the build writes the `.cmd` files with
+CRLF line endings and the guide as UTF-8 with BOM.
+
+Known limits: the shortcut has no AppUserModelID, so pinning the running window
+to the taskbar may pin python instead of the shortcut; the installer and
+`.cmd` files themselves can still show a SmartScreen prompt after download.
+
+## PyInstaller executable build
 
 Build on 64-bit Windows with the same Python environment used to run AstroLapse.
 Install application dependencies first, then install the separate build dependency:

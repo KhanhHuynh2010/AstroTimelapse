@@ -2,6 +2,15 @@
 
 ## 0.6.0 — shareable Windows release (2026-11-28)
 
+- Portable release with a one-click installer: `scripts/build_portable.py`
+  packs the embeddable Python runtime, the needed packages (unused Qt modules
+  removed), the source and FFmpeg with `CaiDat.cmd` / `GoCaiDat.cmd` /
+  `HUONG_DAN.txt` (templates in `scripts/portable`). Installs per user to
+  `%LOCALAPPDATA%\Programs\AstroLapse` with Desktop/Start Menu shortcuts and a
+  Settings > Apps entry. Unlike the unsigned PyInstaller exe, it runs on a PC
+  with Smart App Control on (verified on the development PC).
+- The bundled FFmpeg is also found in `ffmpeg\` beside `main.py` (portable layout).
+
 - Version 0.6.0, covering everything listed below since 0.5.0 (theme, faster
   rendering, 10-bit HEVC, zoom/pan, soundtrack editor, crop framing...).
 - A packaged build uses `ffmpeg\ffmpeg.exe` beside `AstroLapse.exe` when the

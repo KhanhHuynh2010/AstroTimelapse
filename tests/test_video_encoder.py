@@ -255,10 +255,16 @@ def test_packaged_build_prefers_bundled_ffmpeg_and_explicit_path_wins(tmp_path, 
     monkeypatch.setattr(video.sys, "executable", str(app / "AstroLapse.exe"))
     monkeypatch.setattr(video.shutil, "which", lambda name: str(on_path) if name == "ffmpeg" else name)
 
-    # Running from source never looks beside the interpreter.
+    # Not frozen: never beside the interpreter, only beside the astrolapse package.
     monkeypatch.delattr(video.sys, "frozen", raising=False)
+    source_tree = tmp_path / "checkout"
+    monkeypatch.setattr(video, "__file__", str(source_tree / "astrolapse" / "export" / "video_encoder.py"))
     assert video.bundled_ffmpeg() is None
     assert video._resolve_ffmpeg("") == str(on_path.resolve())
+    (source_tree / "ffmpeg").mkdir(parents=True)
+    portable = source_tree / "ffmpeg" / "ffmpeg.exe"
+    portable.write_bytes(b"MZ")
+    assert video._resolve_ffmpeg("") == str(portable.resolve())
 
     monkeypatch.setattr(video.sys, "frozen", True, raising=False)
     assert video._resolve_ffmpeg("") == str(bundled.resolve())
