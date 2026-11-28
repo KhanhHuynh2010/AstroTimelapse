@@ -1,6 +1,20 @@
 # AstroLapse development status
 
-Updated: 2026-11-21 (Asia/Saigon)
+Updated: 2026-11-28 (Asia/Saigon)
+
+## 0.6.0 release bundle (2026-11-28)
+
+307 passed, 2 skipped. Built `dist\release-0.6.0-final\AstroLapse` (327 MB) and
+`AstroLapse-0.6.0-win64.zip` (137 MB, zip integrity checked) with PyInstaller
+6.22.3, Python 3.12.10, no rawpy, FFmpeg 8.1.1 essentials (gyan.dev) bundled.
+The bundled ffmpeg.exe ran during the build (version recorded in build-info).
+`dist\release-0.6.0` is a partially deleted earlier attempt (a
+`--replace-existing` rebuild hit WinError 5); do not share it.
+
+Not verified: the packaged AstroLapse.exe could not be started on the build
+machine — Smart App Control blocks the unsigned executable (Application
+Control policy). It must be tried on another Windows PC before wide sharing.
+The build is not code-signed, so other PCs show a SmartScreen warning.
 
 ## Crop framing in the viewer (2026-11-21)
 

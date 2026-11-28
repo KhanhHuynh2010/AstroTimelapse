@@ -88,10 +88,11 @@ unchanged source pixel values before format/bit-depth conversion.
 
 ## Render MP4 video
 
-Install an FFmpeg build that supplies `libx264` for CPU H.264. Put `ffmpeg.exe`
-on `PATH`, or select its full path in **Render Video**. FFmpeg is an external
-executable and is not installed by `pip`, downloaded by AstroLapse or included in
-the current build script. Normal rendering is offline. FFprobe is useful for
+The packaged Windows release ships FFmpeg in its `ffmpeg` folder and uses it
+automatically. When running from source, install an FFmpeg build that supplies
+`libx264` for CPU H.264, put `ffmpeg.exe` on `PATH`, or select its full path in
+**Render Video**. FFmpeg is never installed by `pip` or downloaded by AstroLapse;
+the build script bundles it only with `--ffmpeg-dir` (see docs/packaging.md). Normal rendering is offline. FFprobe is useful for
 development verification but is not required by the application.
 
 After analysis, click **Render Video**, choose a new `.mp4` output path and set:

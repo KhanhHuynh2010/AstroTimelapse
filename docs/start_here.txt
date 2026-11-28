@@ -1,0 +1,62 @@
+AstroLapse - start here
+=======================
+
+AstroLapse turns a folder of photos (JPEG, PNG or TIFF) into a timelapse
+video: it measures each frame's brightness, removes flicker automatically,
+lets you preview and crop, and renders an MP4 up to 4K. Your original photos
+are never changed. Everything runs offline on your own PC.
+
+Developed and tested on 64-bit Windows 11. No installation needed.
+
+
+1. Unpack and run
+-----------------
+- Unpack the whole zip to a normal folder, for example
+  C:\Users\<you>\AstroLapse  (not inside the zip viewer, not Program Files).
+- Keep everything in the folder together. AstroLapse.exe needs the
+  "_internal" and "ffmpeg" folders next to it; copying only the .exe will
+  not work.
+- Double-click AstroLapse.exe.
+
+
+2. "Windows protected your PC"
+------------------------------
+This build is not digitally signed, so Windows may warn you the first time.
+Click "More info", then "Run anyway".
+
+If Windows Smart App Control is turned on, unsigned programs are blocked
+completely and no "Run anyway" button appears. AstroLapse cannot run on that
+PC until it is signed; the source code (link below) can still be run with
+Python.
+
+
+3. Quick workflow
+-----------------
+1. Import Images (Ctrl+I): choose the folder with your frames, ideally
+   exported from Lightroom (or similar) as JPEG or TIFF, all the same size.
+2. Analyze (F5), check the brightness graph and adjust the smoothing if
+   needed.
+3. Optional: pick a crop shape under the viewer and drag it into place.
+4. Press Play to preview, then Render Video (Ctrl+R) and choose a new .mp4
+   file.
+
+Save your work with Save (Ctrl+S). See docs\user_guide.md for details.
+
+
+4. FFmpeg
+---------
+Video rendering uses FFmpeg, included in the "ffmpeg" folder (a static
+Windows build from www.gyan.dev; version and source-code link are in
+ffmpeg\README.txt). AstroLapse uses it automatically. To use a different
+FFmpeg, select its ffmpeg.exe in the Render Video dialog.
+
+GPU encoding (NVIDIA NVENC, AMD AMF) is used when your graphics card and
+driver support it; otherwise AstroLapse falls back to the CPU encoder.
+
+
+5. Licence, source code, feedback
+---------------------------------
+AstroLapse is free software under the GNU General Public License v3.0 or
+later (see LICENSE). FFmpeg is distributed under GPL v3 (ffmpeg\LICENSE).
+Source code, updates and bug reports:
+https://github.com/KhanhHuynh2010/AstroTimelapse

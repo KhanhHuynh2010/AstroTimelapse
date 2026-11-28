@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — shareable Windows release (2026-11-28)
+
+- Version 0.6.0, covering everything listed below since 0.5.0 (theme, faster
+  rendering, 10-bit HEVC, zoom/pan, soundtrack editor, crop framing...).
+- A packaged build uses `ffmpeg\ffmpeg.exe` beside `AstroLapse.exe` when the
+  FFmpeg path is blank, before looking on `PATH`; an explicit path still wins.
+- `scripts/build_windows.py` gains `--ffmpeg-dir` (ships ffmpeg.exe with its
+  LICENSE and README) and `--zip` (writes `AstroLapse-<version>-win64.zip`).
+  Bundles now include `START_HERE.txt` for end users and the project `LICENSE`.
+
 ## Unreleased — crop framing in the viewer (2026-11-21)
 
 - New crop list and Edit crop / Done button under the viewer. A chosen shape

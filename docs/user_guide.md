@@ -108,9 +108,10 @@ Allow disk space for the full output. A forced shutdown can leave a private
 
 ## Render a timelapse video
 
-1. Install FFmpeg separately and make `ffmpeg.exe` available on `PATH`, or choose
-   its executable in the video dialog. It is not installed by the Python setup
-   script. A build with `libx264` provides CPU H.264; H.265 needs `libx265` or an
+1. The packaged release includes FFmpeg in its `ffmpeg` folder and uses it
+   automatically. When running from source, install FFmpeg separately and make
+   `ffmpeg.exe` available on `PATH`, or choose its executable in the video dialog;
+   it is not installed by the Python setup script. A build with `libx264` provides CPU H.264; H.265 needs `libx265` or an
    available hardware encoder.
 2. Import and analyze the whole sequence, then inspect deflicker. Video rendering
    uses these same corrections; the Original preview toggle does not disable them.

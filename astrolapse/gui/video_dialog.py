@@ -188,7 +188,7 @@ class VideoRenderDialog(QDialog):
         self.crop_changed()
         executable = QHBoxLayout()
         self.ffmpeg_path = QLineEdit(settings.ffmpeg_path)
-        self.ffmpeg_path.setPlaceholderText("Blank: find ffmpeg on PATH")
+        self.ffmpeg_path.setPlaceholderText("Blank: bundled FFmpeg, otherwise ffmpeg on PATH")
         executable.addWidget(self.ffmpeg_path)
         ffmpeg_browse = QPushButton("Browse…")
         ffmpeg_browse.clicked.connect(self.choose_ffmpeg)

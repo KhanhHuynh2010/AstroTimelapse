@@ -44,10 +44,29 @@ This writes `dist\release-0.5.0\AstroLapse\AstroLapse.exe`. If replacing a previ
 bundle fails with access denied, it may be partially removed; do not assume it
 remains usable. A side-by-side build avoids deleting that previous directory.
 
-FFmpeg is not bundled. Install a suitable FFmpeg build separately and put its
-executable on `PATH`, or choose its path in the Render Video dialog. Encoder
-availability depends on that build and actual device/driver support. The build
-does not establish camera/RAW or GPU encoder compatibility.
+## Release build for sharing
+
+```bat
+scripts\build_windows.bat --dist-subdir release-0.6.0 --ffmpeg-dir C:\ffmpeg-8.1.1 --zip
+```
+
+`--ffmpeg-dir` takes an FFmpeg build folder containing `bin\ffmpeg.exe` and
+`LICENSE` (for example the gyan.dev "essentials" static build). The script copies
+`ffmpeg.exe`, `LICENSE` and the build's `README.txt` (version and source-code
+link, needed to meet FFmpeg's GPL terms) into `AstroLapse\ffmpeg\`. A packaged
+AstroLapse uses that copy when the FFmpeg path in Render Video is blank, then
+falls back to `PATH`; an explicitly selected path always wins. Running from
+source never looks for a bundled copy.
+
+`--zip` writes `AstroLapse-<version>-win64.zip` beside the bundle folder; it
+unpacks into a single `AstroLapse` folder. Every bundle also contains
+`START_HERE.txt` (from `docs\start_here.txt`) for end users, `LICENSE`, and
+`build-info.json` with `ffmpeg_included` / `ffmpeg_version`.
+
+Without `--ffmpeg-dir`, FFmpeg is not bundled: install a suitable build
+separately and put its executable on `PATH`, or choose its path in the Render
+Video dialog. Encoder availability depends on that build and actual device/driver
+support. The build does not establish camera/RAW or GPU encoder compatibility.
 
 ## Verification
 

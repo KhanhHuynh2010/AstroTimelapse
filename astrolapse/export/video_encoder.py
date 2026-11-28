@@ -9,6 +9,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 import time
@@ -158,10 +159,22 @@ def _subprocess_options():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+def bundled_ffmpeg():
+    """ffmpeg.exe shipped in an ``ffmpeg`` folder beside the packaged AstroLapse.exe, or None.
+
+    Only a frozen (packaged) build looks there; running from source uses PATH.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    candidate = Path(sys.executable).resolve().parent / "ffmpeg" / "ffmpeg.exe"
+    return str(candidate) if candidate.is_file() else None
+
+
 def _resolve_ffmpeg(configured):
+    """The configured FFmpeg executable, else the bundled copy, else ffmpeg on PATH."""
     if not isinstance(configured, str) or "\0" in configured:
         raise ValueError("Invalid FFmpeg executable path")
-    candidate = shutil.which(configured or "ffmpeg")
+    candidate = shutil.which(configured) if configured else (bundled_ffmpeg() or shutil.which("ffmpeg"))
     if not candidate:
         raise FileNotFoundError("FFmpeg was not found. Install FFmpeg on PATH or select ffmpeg.exe")
     path = Path(candidate).resolve()

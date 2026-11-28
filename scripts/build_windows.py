@@ -19,8 +19,22 @@ def main():
                         help="Optional single directory name under dist for a side-by-side build")
     parser.add_argument("--with-raw", action="store_true",
                         help="Include optional rawpy/LibRaw; omitted by default for JPEG workflows")
+    parser.add_argument("--ffmpeg-dir", type=Path,
+                        help="FFmpeg build folder (with bin\\ffmpeg.exe and LICENSE) to ship in the bundle")
+    parser.add_argument("--zip", action="store_true",
+                        help="Also write AstroLapse-<version>-win64.zip next to the bundle folder")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    ffmpeg_files = []
+    if args.ffmpeg_dir is not None:
+        ffmpeg_dir = args.ffmpeg_dir.resolve()
+        executable_source = ffmpeg_dir / "bin" / "ffmpeg.exe"
+        if not executable_source.is_file() or not (ffmpeg_dir / "LICENSE").is_file():
+            parser.error("--ffmpeg-dir must contain bin\\ffmpeg.exe and LICENSE")
+        # The licence and the build's README (version, source-code link) travel with the binary.
+        ffmpeg_files = [executable_source, ffmpeg_dir / "LICENSE"]
+        if (ffmpeg_dir / "README.txt").is_file():
+            ffmpeg_files.append(ffmpeg_dir / "README.txt")
     if args.dist_subdir and (args.dist_subdir in {".", ".."} or
             any(character in args.dist_subdir for character in '/\\:<>"|?*') or
             args.dist_subdir.endswith((".", " "))):
@@ -74,8 +88,18 @@ def main():
         raise RuntimeError("PyInstaller completed without producing AstroLapse.exe")
     documentation = destination / "docs"
     documentation.mkdir(exist_ok=True)
-    for source in (root / "README.md", root / "CHANGELOG.md"):
+    for source in (root / "README.md", root / "CHANGELOG.md", root / "LICENSE"):
         shutil.copy2(source, destination / source.name)
+    shutil.copy2(root / "docs" / "start_here.txt", destination / "START_HERE.txt")
+    ffmpeg_version = None
+    if ffmpeg_files:
+        bundled = destination / "ffmpeg"
+        bundled.mkdir(exist_ok=True)
+        for source in ffmpeg_files:
+            shutil.copy2(source, bundled / source.name)
+        probe = subprocess.run([str(bundled / "ffmpeg.exe"), "-hide_banner", "-version"],
+                               capture_output=True, text=True, check=False)
+        ffmpeg_version = probe.stdout.splitlines()[0] if probe.returncode == 0 and probe.stdout else None
     for name in ("user_guide.md", "packaging.md"):
         shutil.copy2(root / "docs" / name, documentation / name)
     packages = ("PyInstaller", "PySide6", "numpy", "Pillow", "tifffile", "imagecodecs", "rawpy")
@@ -94,11 +118,19 @@ def main():
                    "python": platform.python_version(), "platform": platform.platform(),
                    "packages": versions, "rawpy_included": raw_available,
                    "libraw_version": libraw_version,
-                   "ffmpeg_included": False,
+                   "ffmpeg_included": bool(ffmpeg_files),
+                   "ffmpeg_version": ffmpeg_version,
                    "distribution": "PyInstaller onedir; keep the whole folder together"}
     (destination / "build-info.json").write_text(json.dumps(information, indent=2), encoding="utf-8")
     print(f"Built {executable}")
     print(f"Distribute the entire {destination} folder, including _internal.")
+    if args.zip:
+        archive = distribution_root / f"AstroLapse-{application_version}-win64"
+        if archive.with_suffix(".zip").exists():
+            archive.with_suffix(".zip").unlink()
+        # The archive holds the AstroLapse folder itself, so it unpacks into one folder.
+        written = shutil.make_archive(str(archive), "zip", root_dir=distribution_root, base_dir="AstroLapse")
+        print(f"Wrote {written}")
     return 0
 
 

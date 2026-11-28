@@ -242,3 +242,28 @@ def test_auto_falls_through_failed_nvenc_and_amf_to_cpu(tmp_path, monkeypatch):
                                 video.VideoSettings(), Event())
     assert attempts == ["h264_nvenc", "h264_amf", "libx264"] and result.encoder == "libx264"
     assert "falling back to h264_amf" in result.warnings[0] and "falling back to libx264" in result.warnings[1]
+
+
+def test_packaged_build_prefers_bundled_ffmpeg_and_explicit_path_wins(tmp_path, monkeypatch):
+    app = tmp_path / "AstroLapse"
+    (app / "ffmpeg").mkdir(parents=True)
+    bundled = app / "ffmpeg" / "ffmpeg.exe"
+    bundled.write_bytes(b"MZ")
+    on_path = tmp_path / "path" / "ffmpeg.exe"
+    on_path.parent.mkdir()
+    on_path.write_bytes(b"MZ")
+    monkeypatch.setattr(video.sys, "executable", str(app / "AstroLapse.exe"))
+    monkeypatch.setattr(video.shutil, "which", lambda name: str(on_path) if name == "ffmpeg" else name)
+
+    # Running from source never looks beside the interpreter.
+    monkeypatch.delattr(video.sys, "frozen", raising=False)
+    assert video.bundled_ffmpeg() is None
+    assert video._resolve_ffmpeg("") == str(on_path.resolve())
+
+    monkeypatch.setattr(video.sys, "frozen", True, raising=False)
+    assert video._resolve_ffmpeg("") == str(bundled.resolve())
+    assert video._resolve_ffmpeg(str(on_path)) == str(on_path.resolve())
+
+    # Without the bundled copy a packaged build falls back to PATH.
+    bundled.unlink()
+    assert video._resolve_ffmpeg("") == str(on_path.resolve())
